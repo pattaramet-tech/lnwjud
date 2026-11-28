@@ -1,0 +1,61 @@
+name: FIX-08 Hosted Upgrade and Rollback Qualification
+on:
+  push:
+    branches: [test/fix08-r24-qualification]
+    paths:
+      - '.github/workflows/fix08-hosted-qualification.yml'
+      - 'scripts/test-fix08-hosted-upgrade.ps1'
+      - 'native/windows-containment-helper/tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fix08-hosted-upgrade-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'pattaramet-tech/lnwjud' && github.ref == 'refs/heads/test/fix08-r24-qualification'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify candidate source and build qualification driver
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'HOSTED_RUNNER_REQUIRED' }
+          git diff --exit-code c99f457c78be28a1007497593ab9869db5a58ac4 HEAD -- . ':(exclude).github/workflows/fix08-hosted-qualification.yml' ':(exclude)scripts/test-fix08-hosted-upgrade.ps1' ':(exclude)native/windows-containment-helper/tests/HostedUpgradeFixture.cs' ':(exclude)native/windows-containment-helper/tests/Program.cs'
+          if ($LASTEXITCODE -ne 0) { throw 'CANDIDATE_PRODUCTION_SOURCE_CHANGED' }
+          dotnet build native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { throw 'QUALIFICATION_DRIVER_BUILD_FAILED' }
+      - name: Run native legacy recovery fixture suites
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'native/windows-containment-helper/tests/bin/Release/net8.0/win-x64/ContainmentNativeTests.exe'
+          & $exe legacy-import-abort-suite
+          if ($LASTEXITCODE -ne 0) { throw 'LEGACY_IMPORT_SUITE_FAILED' }
+          & $exe legacy-managed-writer-suite
+          if ($LASTEXITCODE -ne 0) { throw 'LEGACY_WRITER_SUITE_FAILED' }
+      - name: Download exact FIX-07 installer artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dev-windows-installer-a5f471b90f9b7d0cfcf81a6139eb7371f37381f7
+          path: ${{ runner.temp }}/fix07-package
+          run-id: '45985876105'
+          github-token: ${{ github.token }}
+      - name: Download exact R24 candidate installer artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dev-windows-installer-c99f457c78be28a1007497593ab9869db5a58ac4
+          path: ${{ runner.temp }}/fix08-package
+          run-id: '46162378591'
+          github-token: ${{ github.token }}
+      - name: Qualify real legacy hold upgrade and controlled rollback
+        shell: pwsh
+        run: ./scripts/test-fix08-hosted-upgrade.ps1

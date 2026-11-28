@@ -99,6 +99,7 @@ internal static class NativeTests
         {
             switch (args[0])
             {
+                case "hosted-upgrade-fixture": return HostedUpgradeFixture.Run(args);
                 case "noop": return 0;
                 case "enrollment-ownership": EnrollmentAttestationTests.Ownership(); return 0;
                 case "enrollment-attestation": EnrollmentAttestationTests.Adapter(); return 0;
