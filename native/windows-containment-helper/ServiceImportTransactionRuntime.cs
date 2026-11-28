@@ -50,6 +50,9 @@ internal sealed class ServiceImportTransactionRuntime
     internal ServiceControlObservation Control(string command, ServiceAttemptIdentity identity, string callerSid,
         JsonElement request, SafeAccessTokenHandle callerToken)
     {
+        // Reject out-of-scope identities before Inspect can reconcile a managed writer.
+        if (command == "abort_prepared_import" && !ServiceAttemptLedger.IsLegacyRepositoryImport(identity))
+            throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_UNVERIFIED");
         ValidateCaller(identity, callerSid, callerToken);
         var args = ParseArguments(request, command);
         lock (gate)
@@ -61,6 +64,9 @@ internal sealed class ServiceImportTransactionRuntime
                 if (!SamePublicationRequest(entry.Arguments, args)) throw new IOException("SERVICE_IMPORT_REQUEST_CONFLICT");
                 return InspectEntry("publish_import", entry, callerToken) with { Command = command };
             }
+            if (command == "abort_prepared_import")
+                return AbortPreparedLegacyImport(identity, callerSid, callerToken, args,
+                    existing ?? throw new IOException("SERVICE_IMPORT_TRANSACTION_MISSING"));
             if (command is not ("prepare_import" or "publish_import")) throw new IOException("SERVICE_IMPORT_COMMAND_INVALID");
             if (existing is not null && existing.Arguments != args with { ExpectedStageIdentity = null })
                 throw new IOException("SERVICE_IMPORT_REQUEST_CONFLICT");
@@ -120,8 +126,39 @@ internal sealed class ServiceImportTransactionRuntime
         lock (gate) return InspectEntry(command, Load(identity, callerSid) ?? throw new IOException("SERVICE_IMPORT_TRANSACTION_MISSING"), callerToken);
     }
 
+    private ServiceControlObservation AbortPreparedLegacyImport(ServiceAttemptIdentity identity, string callerSid,
+        SafeAccessTokenHandle callerToken, ServiceImportArguments args, ServiceImportRecord entry)
+    {
+        if (entry.Phase != ServiceImportPhase.Prepared || args.ExpectedStageIdentity != entry.StageIdentity
+            || entry.Arguments != args with { ExpectedStageIdentity = null })
+            throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_TRANSACTION_UNVERIFIED");
+        // Retain the original Prepared transaction (schema 1) as historical evidence.
+        // The exact cancellation/terminal row is the durable abort state in schema 2.
+        using var anchor = WindowsIdentity.RunImpersonated(callerToken, () =>
+            new RepositoryImportAnchor(entry.Arguments.WorkspaceRoot, entry.Arguments.Destination, false));
+        _ = ledger.AbortFailedLegacyImport(identity, callerSid, () =>
+        {
+            WindowsIdentity.RunImpersonated(callerToken, () =>
+            {
+                if (anchor.ParentIdentity != entry.ParentIdentity
+                    || anchor.PrepareStage(entry.Arguments.StagePath!, false) != entry.StageIdentity)
+                    throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_STAGE_CHANGED");
+                anchor.PinDistinctDestinationForAbort(entry.Arguments.StagePath!);
+            });
+        });
+        return new ServiceControlObservation(identity, "abort_prepared_import",
+            new ServiceImportReceipt(2, "aborted", entry.StageIdentity!, entry.Arguments.Commit));
+    }
+
     private ServiceControlObservation InspectEntry(string command, ServiceImportRecord entry, SafeAccessTokenHandle callerToken)
     {
+        if (entry.Phase == ServiceImportPhase.Prepared && ServiceAttemptLedger.IsLegacyRepositoryImport(entry.Identity))
+        {
+            var observed = ledger.Inspect(entry.Identity, entry.CallerSid);
+            if (observed.CancellationRequested && !observed.ReservationHeld && !observed.PublicationCommitted
+                && observed.Phase == ServiceAttemptPhase.TerminalVerified)
+                throw new IOException("SERVICE_LEGACY_IMPORT_ABORTED");
+        }
         if (entry.Phase == ServiceImportPhase.CreatingStage) throw new IOException("SERVICE_IMPORT_PREPARATION_UNKNOWN");
         if (command == "prepare_import" && entry.Phase == ServiceImportPhase.Prepared)
         {
@@ -182,7 +219,7 @@ internal sealed class ServiceImportTransactionRuntime
                 || String.IsNullOrWhiteSpace(args.PrivateHome) || !Path.IsPathFullyQualified(args.PrivateHome)
                 || !String.Equals(Path.GetDirectoryName(Path.GetFullPath(args.StagePath)), Path.GetDirectoryName(Path.GetFullPath(args.WorkspaceRoot)), StringComparison.OrdinalIgnoreCase)
                 || !Regex.IsMatch(Path.GetFileName(args.StagePath), "^\\.lnwjud-import-stage-[0-9a-f-]{36}$", RegexOptions.CultureInvariant)
-                || command == "publish_import" && (args.ExpectedStageIdentity is null || !NativeIdentity.IsMatch(args.ExpectedStageIdentity))
+                || (command is "publish_import" or "abort_prepared_import") && (args.ExpectedStageIdentity is null || !NativeIdentity.IsMatch(args.ExpectedStageIdentity))
                 || command == "prepare_import" && args.ExpectedStageIdentity is not null)
                 throw new IOException("SERVICE_IMPORT_REQUEST_INVALID");
         }

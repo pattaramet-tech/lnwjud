@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -908,6 +908,7 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
   it.each([
     { inspectReason: 'SERVICE_RECOVERY_NATIVE_BOOT_REQUIRED', expected: 'SERVICE_RECOVERY_JOB_UNVERIFIED', recover: true },
     { inspectReason: 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED', expected: 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED', recover: false },
+    { inspectReason: 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING', expected: 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING', recover: false },
     { inspectReason: 'SERVICE_OWNER_MISMATCH', expected: 'SERVICE_OWNER_MISMATCH', recover: false },
   ])('15b. Missing managed ledger: $inspectReason never releases writer', async ({ inspectReason, expected, recover }) => {
     const f = await fixture(10_000);
@@ -926,14 +927,23 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       nativeBinding: binding, nativeReceiptPath: path.join(f.taskDirectory, taskId, 'containment.receipt.json'),
       ownerClientId: clientId, ownerWorkspaceId: workspaceId,
     });
+    const markerPath = path.join(f.taskDirectory, '.index', 'v1', 'active', createHash('sha256').update(binding.reservationId).digest('hex') + '.json');
+    const markerBefore = await readFile(markerPath);
     f.mock.setAttemptLost(true, inspectReason);
     f.mock.setRecoveryJobActive(true);
     f.advanceTime(35_000);
     const recovered = await f.lease.acquire(workspaceId, clientId, 'session-2', 60, true);
     expect(recovered.ok).toBe(false);
-    if (!recovered.ok) expect(recovered.error.details).toMatchObject({
-      blocker_state: 'unknown', native_reason: expected,
-    });
+    if (!recovered.ok) {
+      expect(recovered.error.details).toMatchObject({
+        blocker_state: 'unknown', native_reason: expected, terminal_proof: 'not_observed',
+      });
+      if (expected === 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING') {
+        expect(recovered.error.details?.next_action).toContain('protected attempt and witness are missing');
+        expect(recovered.error.recoverable).toBe(false);
+      }
+    }
+    expect(await readFile(markerPath)).toEqual(markerBefore);
     expect(f.mock.getAbortCalls()).toBe(0);
     expect(f.mock.getRecoveryRecordedAt() !== undefined).toBe(recover);
   }, WINDOWS_WRITER_IO_TEST_TIMEOUT_MS);

@@ -185,7 +185,8 @@ export class SharedManagedWriterAdmission {
     }
     if (proof.state === 'termination_unknown' && reservation.reservedAt !== undefined
       && proof.reason !== 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' && proof.reason !== 'SERVICE_ENDPOINT_NOT_INSTALLED'
-      && proof.reason !== 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED' && proof.reason !== 'SERVICE_OWNER_MISMATCH'
+      && proof.reason !== 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED'
+      && proof.reason !== 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING' && proof.reason !== 'SERVICE_OWNER_MISMATCH'
       && proof.reason !== 'SERVICE_RECOVERY_JOB_UNVERIFIED' && proof.reason !== 'NATIVE_SERVICE_IDENTITY_MISMATCH') {
       proof = await authority.recoverAfterReboot({
         directory: path.dirname(reservation.nativeReceiptPath), binding, recordedAt: reservation.reservedAt,

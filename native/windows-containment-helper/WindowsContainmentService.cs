@@ -280,6 +280,14 @@ internal static class WindowsContainmentService
                 }
                 if (!request.Command.StartsWith("mcp_", StringComparison.Ordinal) && request.Identity is { } generic && ServiceAttemptLedger.IsMcp(generic))
                     throw new IOException("SERVICE_MCP_COMMAND_REQUIRED");
+                if (request.Command == "control" && request.ControlCommand == "abort_prepared_import")
+                {
+                    // Recovery is an explicit local elevated administrator operation,
+                    // never an asserted role or ordinary MCP writer admission.
+                    using var identity = new WindowsIdentity(caller.PrimaryToken.DangerousGetHandle());
+                    if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new UnauthorizedAccessException("SERVICE_LEGACY_IMPORT_ABORT_ADMIN_REQUIRED");
+                }
                 if (request.Command is "run" or "control") BeforeOpaqueLaunch(startup, caller.Sid);
                 object result = request.Command switch
                 {

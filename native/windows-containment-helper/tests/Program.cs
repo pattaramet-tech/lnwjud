@@ -221,6 +221,26 @@ internal static class NativeTests
                         Console.Error.WriteLine("EXEC_PROBE_FAILED: " + failure);
                         return 125;
                     }
+                case "legacy-managed-writer-suite":
+                {
+                    var fixtureRoot = Path.Combine(Path.GetTempPath(), "lnwjud-legacy-writer-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(fixtureRoot);
+                    TestLegacyManagedWriterMissingEvidence(fixtureRoot);
+                    TestManagedWriterRegistration();
+                    TestManagedWriterCollisionWitness();
+                    Console.WriteLine("PASS existing authenticated managed-writer registration and collision recovery");
+                    Console.WriteLine("LEGACY_MANAGED_WRITER_FIXTURE_RETAINED " + fixtureRoot);
+                    return 0;
+                }
+                case "legacy-import-abort-suite":
+                {
+                    var fixtureRoot = Path.Combine(Path.GetTempPath(), "lnwjud-legacy-abort-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(fixtureRoot);
+                    TestFailedLegacyImportAbort(fixtureRoot);
+                    TestLegacyAbortRpcAuthorization(fixtureRoot).GetAwaiter().GetResult();
+                    Console.WriteLine("LEGACY_IMPORT_ABORT_FIXTURE_RETAINED " + fixtureRoot);
+                    return 0;
+                }
                 case "import-suite":
                     var importRoot = Path.Combine(Path.GetTempPath(), "lnwjud-native-import-suite-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(importRoot);
@@ -898,6 +918,97 @@ internal static class NativeTests
         finally { Directory.Delete(directory, true); }
     }
 
+    private static void TestLegacyManagedWriterMissingEvidence(string root)
+    {
+        // These are synthetic protected stores under a disposable fixture root.
+        // An application marker alone is deliberately not a native observation.
+        foreach (var scenario in new[] { "both-missing", "main-terminal", "main-unknown",
+            "witness-empty", "witness-corrupt", "witness-directory", "witness-owner-mismatch" })
+        {
+            var directory = Path.Combine(root, scenario);
+            Directory.CreateDirectory(directory);
+            var store = Path.Combine(directory, "attempts.json");
+            var persistence = new ServiceAttemptLedgerPersistence(store);
+            var unrelated = NewServiceAttemptRequest(Guid.NewGuid().ToString("D"), ServiceAttemptLedger.GlobalReservationKey);
+            var request = NewServiceAttemptRequest(Guid.NewGuid().ToString("D"), ServiceAttemptLedger.GlobalReservationKey) with { Shared = true };
+            request = request with { Identity = request.Identity with { ReservationId = "managed-writer-" + Guid.NewGuid().ToString("D") } };
+            var identity = request.Identity;
+            var sid = request.AuthenticatedCallerSid;
+            var unrelatedRow = new PersistedServiceAttempt(unrelated, ServiceAttemptPhase.LaunchNotStarted,
+                null, null, null, null, null, false);
+            var rows = new List<PersistedServiceAttempt> { unrelatedRow };
+            if (scenario == "main-terminal")
+                rows.Add(new PersistedServiceAttempt(request, ServiceAttemptPhase.TerminalVerified,
+                    12345, ServiceProcessOutcome.Completed, 7, 0, null, false));
+            if (scenario == "main-unknown")
+                rows.Add(new PersistedServiceAttempt(request, ServiceAttemptPhase.TerminationUnknown,
+                    12345, null, null, null, "TERMINATION_UNVERIFIED", true));
+            persistence.Save(rows);
+            var ledger = new ServiceAttemptLedger(persistence);
+            var before = File.ReadAllBytes(store);
+            var witnessKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(identity.AttemptId))).ToLowerInvariant();
+            var witnessPath = Path.Combine(directory, "managed-writer-witness-" + witnessKey + ".json");
+            if (scenario == "witness-empty") File.WriteAllText(witnessPath, "{\"schemaVersion\":2,\"attempts\":[]}");
+            if (scenario == "witness-corrupt") File.WriteAllText(witnessPath, "{");
+            if (scenario == "witness-directory") Directory.CreateDirectory(witnessPath);
+            if (scenario == "witness-owner-mismatch")
+                persistence.ManagedWriterWitness(identity.AttemptId).Save([
+                    new PersistedServiceAttempt(request with { AuthenticatedCallerSid = "S-1-5-21-9999" },
+                        ServiceAttemptPhase.TerminalVerified, 12345, ServiceProcessOutcome.Completed, 0, 0, null, false)]);
+            var witnessBefore = File.Exists(witnessPath) ? File.ReadAllBytes(witnessPath) : null;
+            var now = DateTimeOffset.UtcNow;
+            var job = ContainedProcess.QueryJob(ContainedProcess.GetJobName(identity.AttemptId));
+            if (job.Status != ContainedProcess.JobProbeStatus.NotFound) throw new Exception("Unexpected fixture Job");
+            ServiceAttemptObservation Recover() => ledger.RecoverAfterReboot(identity, sid, now.AddDays(-2), now, job);
+            if (scenario == "main-terminal")
+            {
+                var observed = ledger.Inspect(identity, sid);
+                if (observed.Phase != ServiceAttemptPhase.TerminalVerified || observed.ExitCode != 7
+                    || observed.ReservationHeld || Recover() != observed)
+                    throw new Exception("Original legacy terminal evidence was not preserved");
+            }
+            else if (scenario == "main-unknown")
+            {
+                if (ledger.Inspect(identity, sid).Phase != ServiceAttemptPhase.TerminationUnknown)
+                    throw new Exception("Unknown original native attempt was promoted");
+                ExpectFailure<IOException>(() => Recover(), "SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
+            }
+            else if (scenario == "both-missing")
+            {
+                // Even a claimed later boot and absent Job do not prove the original binding.
+                ledger.BootIdentityForTest = () => throw new Exception("Missing witness consulted boot identity");
+                ExpectFailure<IOException>(() => ledger.Inspect(identity, sid), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+                ExpectFailure<IOException>(() => Recover(), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+                ExpectFailure<IOException>(() => ledger.AbortBeforeLaunch(request), "SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
+                ExpectFailure<IOException>(() => ledger.Prepare(request), "SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
+            }
+            else if (scenario == "witness-owner-mismatch")
+            {
+                ExpectFailure<UnauthorizedAccessException>(() => ledger.Inspect(identity, sid), "ATTEMPT_OWNER_MISMATCH");
+                ExpectFailure<UnauthorizedAccessException>(() => Recover(), "ATTEMPT_OWNER_MISMATCH");
+            }
+            else
+            {
+                ExpectFailure<IOException>(() => ledger.Inspect(identity, sid), "ATTEMPT_STORE_CORRUPT");
+                ExpectFailure<IOException>(() => Recover(), "ATTEMPT_STORE_CORRUPT");
+            }
+            if (!File.ReadAllBytes(store).AsSpan().SequenceEqual(before)
+                || witnessBefore is not null && !File.ReadAllBytes(witnessPath).AsSpan().SequenceEqual(witnessBefore)
+                || witnessBefore is null && File.Exists(witnessPath))
+                throw new Exception("Recovery refusal mutated protected evidence: " + scenario);
+            if (scenario == "both-missing")
+            {
+                var registration = ledger.RegisterManagedWriter(identity, sid);
+                if (registration.Identity.AttemptId == identity.AttemptId || registration.Identity.ReservationId == identity.ReservationId
+                    || registration.Identity.RequestDigest == identity.RequestDigest)
+                    throw new Exception("Registration recreated missing historical binding");
+                ExpectFailure<IOException>(() => ledger.Inspect(identity, sid), "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING");
+            }
+            Console.WriteLine("PASS legacy-managed-writer " + scenario);
+        }
+    }
+
     private static void TestManagedWriterRegistration()
     {
         var directory = Path.Combine(Path.GetTempPath(), "lnwjud-writer-registration-" + Guid.NewGuid().ToString("N"));
@@ -1151,6 +1262,205 @@ internal static class NativeTests
         File.WriteAllText(recordFile, "{");
         ExpectFailure<IOException>(() => recovered.Inspect("prepare_import", request.Identity, sid, caller.AccessToken), "SERVICE_IMPORT_STORE_CORRUPT");
         if (!reopened.Inspect(request.Identity, sid).ReservationHeld) throw new Exception("Corrupt import metadata released its reservation");
+    }
+
+    private static async Task TestLegacyAbortRpcAuthorization(string root)
+    {
+        var directory = Path.Combine(root, "rpc-auth");
+        var workspace = Path.Combine(directory, "workspace");
+        var home = Path.Combine(directory, "home");
+        Directory.CreateDirectory(workspace);
+        Directory.CreateDirectory(home);
+        var stage = Path.Combine(directory, ".lnwjud-import-stage-" + Guid.NewGuid().ToString("D"));
+        var imports = Path.Combine(directory, "imports");
+        var store = Path.Combine(directory, "attempts.json");
+        using var caller = WindowsIdentity.GetCurrent();
+        var sid = caller.User!.Value;
+        var elevated = new WindowsPrincipal(caller).IsInRole(WindowsBuiltInRole.Administrator);
+        var id = "repository-import-" + Guid.NewGuid().ToString("D");
+        var original = NewServiceAttemptRequest(id, ServiceAttemptLedger.GlobalReservationKey);
+        var request = original with { AuthenticatedCallerSid = sid, Shared = true,
+            Identity = original.Identity with { TaskId = id, ReservationId = id } };
+        var identity = request.Identity;
+        var ledger = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store), imports);
+        ledger.Prepare(request);
+        ledger.TryCommitDispatch(identity, sid, request.OperationDigest);
+        ledger.MarkRunning(identity, sid, Environment.ProcessId);
+        var runtime = new ServiceImportTransactionRuntime(ledger, imports, useCurrentUserTestLauncher: true);
+        var commit = new string('a', 40);
+        var prepared = runtime.Control("prepare_import", identity, sid,
+            JsonSerializer.SerializeToElement(new { workspaceRoot = workspace, destination = "repo",
+                stagePath = stage, commit, privateHome = home }), caller.AccessToken);
+        Directory.CreateDirectory(Path.Combine(workspace, "repo"));
+        ledger.RecordTerminal(identity, sid, ServiceProcessOutcome.Completed, 1, 0);
+        var before = File.ReadAllBytes(store);
+        var pipeName = "lnwjud-legacy-abort-fixture-" + Guid.NewGuid().ToString("N");
+        using var stopping = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var server = WindowsContainmentService.RunPipeServerAsync(pipeName, ledger, stopping.Token, useCurrentUserTestLauncher: true);
+        var json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        async Task<JsonDocument> Send(ServiceAttemptIdentity askedIdentity) => await SendServiceRpcAsync(pipeName,
+            JsonSerializer.SerializeToUtf8Bytes(new { protocol = 3, command = "control", identity = askedIdentity,
+                controlCommand = "abort_prepared_import", controlRequest = new { workspaceRoot = workspace,
+                    destination = "repo", stagePath = stage, commit, privateHome = home,
+                    expectedStageIdentity = prepared.Result.NativeIdentity } }, json));
+        try
+        {
+            using var wrongSession = await Send(identity with { OwnerSessionId = "foreign-session" });
+            if (wrongSession.RootElement.GetProperty("ok").GetBoolean()
+                || !File.ReadAllBytes(store).AsSpan().SequenceEqual(before))
+                throw new Exception("Abort RPC accepted foreign identity");
+            using var response = await Send(identity);
+            if (elevated)
+            {
+                if (!response.RootElement.GetProperty("ok").GetBoolean()
+                    || response.RootElement.GetProperty("result").GetProperty("result").GetProperty("state").GetString() != "aborted"
+                    || ledger.Inspect(identity, sid).ReservationHeld)
+                    throw new Exception("Elevated exact-owner abort RPC did not succeed");
+            }
+            else if (response.RootElement.GetProperty("ok").GetBoolean()
+                || response.RootElement.GetProperty("error").GetString() != "SERVICE_OWNER_MISMATCH"
+                || !File.ReadAllBytes(store).AsSpan().SequenceEqual(before))
+                throw new Exception("Non-elevated abort RPC did not fail closed");
+            Console.WriteLine("PASS legacy-import-abort RPC role " + (elevated ? "elevated-owner" : "non-elevated-denied"));
+        }
+        finally
+        {
+            stopping.Cancel();
+            try { await server.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    private static void TestFailedLegacyImportAbort(string root)
+    {
+        foreach (var scenario in new[] { "success", "running", "successful-exit", "publication-committed",
+            "wrong-owner", "wrong-session", "wrong-stage-identity", "wrong-commit", "missing-destination",
+            "stage-replaced", "live-job", "corrupt-transaction", "persistence-failure", "not-legacy" })
+        {
+            var directory = Path.Combine(root, scenario);
+            var workspace = Path.Combine(directory, "workspace");
+            var home = Path.Combine(directory, "home");
+            Directory.CreateDirectory(workspace);
+            Directory.CreateDirectory(home);
+            var stage = Path.Combine(directory, ".lnwjud-import-stage-" + Guid.NewGuid().ToString("D"));
+            var destination = Path.Combine(workspace, "repo");
+            using var caller = WindowsIdentity.GetCurrent();
+            var sid = caller.User!.Value;
+            var id = "repository-import-" + Guid.NewGuid().ToString("D");
+            var original = NewServiceAttemptRequest(id, ServiceAttemptLedger.GlobalReservationKey);
+            var request = original with { AuthenticatedCallerSid = sid, Shared = true,
+                Identity = scenario == "not-legacy" ? original.Identity :
+                    original.Identity with { TaskId = id, ReservationId = id } };
+            var identity = request.Identity;
+            var store = Path.Combine(directory, "attempts.json");
+            var imports = Path.Combine(directory, "imports");
+            var ledger = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store), imports);
+            ledger.Prepare(request);
+            ledger.TryCommitDispatch(identity, sid, request.OperationDigest);
+            ledger.MarkRunning(identity, sid, Environment.ProcessId);
+            var runtime = new ServiceImportTransactionRuntime(ledger, imports, useCurrentUserTestLauncher: true);
+            var commit = new string('a', 40);
+            JsonElement Args(string? expectedStageIdentity = null, string? requestedCommit = null) =>
+                JsonSerializer.SerializeToElement(new { workspaceRoot = workspace, destination = "repo",
+                    stagePath = stage, commit = requestedCommit ?? commit, privateHome = home, expectedStageIdentity });
+            var prepared = runtime.Control("prepare_import", identity, sid, Args(), caller.AccessToken);
+            var stageId = prepared.Result.NativeIdentity;
+            File.WriteAllText(Path.Combine(stage, "stage-sentinel"), "stage-preserved");
+            if (scenario != "missing-destination")
+            {
+                Directory.CreateDirectory(destination);
+                File.WriteAllText(Path.Combine(destination, "destination-sentinel"), "destination-preserved");
+            }
+            if (scenario == "publication-committed")
+                ledger.CommitImportPublication(identity, sid, () => { });
+            if (scenario != "running")
+                ledger.RecordTerminal(identity, sid, ServiceProcessOutcome.Completed, scenario == "successful-exit" ? 0 : 1, 0);
+            if (scenario == "stage-replaced")
+            {
+                Directory.Move(stage, stage + "-retained");
+                Directory.CreateDirectory(stage);
+                File.WriteAllText(Path.Combine(stage, "stage-sentinel"), "replacement");
+            }
+            var recordFile = Directory.GetFiles(imports, "*.json").Single();
+            if (scenario == "corrupt-transaction") File.WriteAllText(recordFile, "{");
+            var ledgerBefore = File.ReadAllBytes(store);
+            var importBefore = File.ReadAllBytes(recordFile);
+            var before = ledger.Inspect(identity, sid);
+            var askedIdentity = scenario == "wrong-session" ? identity with { OwnerSessionId = "foreign-session" } : identity;
+            var askedSid = scenario == "wrong-owner" ? "S-1-5-21-9999" : sid;
+            var args = Args(scenario == "wrong-stage-identity" ? new string('A', 16) + "-" + new string('A', 32) : stageId,
+                scenario == "wrong-commit" ? new string('b', 40) : commit);
+            ServiceControlObservation Abort() => runtime.Control("abort_prepared_import", askedIdentity, askedSid, args, caller.AccessToken);
+            if (scenario == "success")
+            {
+                var aborted = Abort();
+                if (aborted.Result.State != "aborted" || aborted.Result.NativeIdentity != stageId || aborted.Result.Commit != commit)
+                    throw new Exception("Incorrect abort receipt");
+                var reopened = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store), imports);
+                var recovered = new ServiceImportTransactionRuntime(reopened, imports, useCurrentUserTestLauncher: true);
+                var after = reopened.Inspect(identity, sid);
+                if (after != before with { ReservationHeld = false, CancellationRequested = true })
+                    throw new Exception("Abort changed original terminal evidence");
+                if (recovered.Control("abort_prepared_import", identity, sid, args, caller.AccessToken) != aborted)
+                    throw new Exception("Abort replay changed receipt");
+                ExpectFailure<IOException>(() => recovered.Control("publish_import", identity, sid, args, caller.AccessToken), "SERVICE_IMPORT_CANCELLED");
+                ExpectFailure<IOException>(() => recovered.Inspect("prepare_import", identity, sid, caller.AccessToken), "SERVICE_LEGACY_IMPORT_ABORTED");
+                using var document = JsonDocument.Parse(File.ReadAllBytes(store));
+                if (document.RootElement.GetProperty("schemaVersion").GetInt32() != 2)
+                    throw new Exception("Legacy schema changed");
+                if (new ServiceAttemptLedgerPersistence(store).Load(requireLegacySchema: true).Single().ReservationHeld)
+                    throw new Exception("Rollback-compatible ledger retained abort hold");
+                reopened.Prepare(NewServiceAttemptRequest("after-legacy-abort", ServiceAttemptLedger.GlobalReservationKey) with { Shared = true });
+            }
+            else if (scenario == "live-job")
+            {
+                using var job = ContainedProcess.Start(Executable, ["sleep", "30000"], directory, false, EnvironmentBlock,
+                    jobName: ContainedProcess.GetJobName(identity.AttemptId));
+                try { ExpectFailure<IOException>(() => Abort(), "SERVICE_RECOVERY_JOB_UNVERIFIED"); }
+                finally { job.Cancel(); }
+            }
+            else if (scenario == "persistence-failure")
+            {
+                using (var pin = new FileStream(store, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    ExpectFailure<IOException>(() => Abort(), "ATTEMPT_STORE_UNAVAILABLE");
+                ExpectFailure<IOException>(() => ledger.Inspect(identity, sid), "ATTEMPT_STORE_UNAVAILABLE");
+                var reopened = new ServiceAttemptLedger(new ServiceAttemptLedgerPersistence(store), imports);
+                if (reopened.Inspect(identity, sid) != before) throw new Exception("Failed persistence lost original hold");
+            }
+            else if (scenario is "wrong-owner" or "wrong-session")
+                ExpectFailure<UnauthorizedAccessException>(() => Abort(), "ATTEMPT_OWNER_MISMATCH");
+            else if (scenario == "missing-destination")
+            {
+                try { Abort(); throw new Exception("Missing destination accepted"); }
+                catch (IOException ex) when (ex.Message.StartsWith("IMPORT_ANCHOR_REFUSED_", StringComparison.Ordinal)) { }
+            }
+            else
+            {
+                var expected = scenario switch
+                {
+                    "wrong-stage-identity" or "wrong-commit" => "SERVICE_LEGACY_IMPORT_ABORT_TRANSACTION_UNVERIFIED",
+                    "stage-replaced" => "SERVICE_LEGACY_IMPORT_ABORT_STAGE_CHANGED",
+                    "corrupt-transaction" => "SERVICE_IMPORT_STORE_CORRUPT",
+                    _ => "SERVICE_LEGACY_IMPORT_ABORT_UNVERIFIED"
+                };
+                ExpectFailure<IOException>(() => Abort(), expected);
+            }
+            if (scenario != "success")
+            {
+                if (!File.ReadAllBytes(store).AsSpan().SequenceEqual(ledgerBefore))
+                    throw new Exception("Denied abort mutated durable ledger: " + scenario);
+                if (scenario != "persistence-failure" && ledger.Inspect(identity, sid) != before)
+                    throw new Exception("Denied abort mutated in-memory ledger: " + scenario);
+            }
+            if (!File.ReadAllBytes(recordFile).AsSpan().SequenceEqual(importBefore))
+                throw new Exception("Abort mutated original transaction: " + scenario);
+            var stageToCheck = scenario == "stage-replaced" ? stage + "-retained" : stage;
+            if (File.ReadAllText(Path.Combine(stageToCheck, "stage-sentinel")) != "stage-preserved"
+                || scenario != "missing-destination" &&
+                    File.ReadAllText(Path.Combine(destination, "destination-sentinel")) != "destination-preserved")
+                throw new Exception("Abort modified stage/destination: " + scenario);
+            Console.WriteLine("PASS legacy-import-abort " + scenario);
+        }
     }
 
     private static void TestServiceImportPublicationRecovery(string root)

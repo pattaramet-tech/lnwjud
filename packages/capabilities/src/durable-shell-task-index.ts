@@ -697,10 +697,13 @@ function writerConflict(input: DurableTaskReservation, marker: MarkerRecord, sta
     : state === 'changed' ? 'Recheck recovery_status, then retry once.'
       : nativeReason === 'SERVICE_ENDPOINT_PACKAGE_MISMATCH' || nativeReason === 'SERVICE_ENDPOINT_NOT_INSTALLED'
         ? 'Repair the matching all-users installation and check the containment service before retrying.'
-        : nativeBound ? 'Inspect the containment reason and use the authenticated recovery workflow.'
-          : 'Retain this reservation and seek independent termination evidence for the exact attempt.';
+        : nativeReason === 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING'
+          ? 'Retain this reservation. The protected attempt and witness are missing; retry or reboot alone cannot establish the original dispatch identity. Seek original authenticated evidence or qualified maintenance.'
+          : nativeBound ? 'Inspect the containment reason and use the authenticated recovery workflow.'
+            : 'Retain this reservation and seek independent termination evidence for the exact attempt.';
   return err({
-    ...appError('CONFLICT', `${operation} is blocked by ${active ? 'an observed active writer' : 'a reservation without verified terminal proof'}. ${nextAction}`, true),
+    ...appError('CONFLICT', `${operation} is blocked by ${active ? 'an observed active writer' : 'a reservation without verified terminal proof'}. ${nextAction}`,
+      nativeReason !== 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING'),
     details: {
       reservation_id: createHash('sha256').update(marker.taskId).digest('hex'),
       scope: marker.ownerWorkspaceId === undefined ? 'workspace_unknown' : marker.ownerWorkspaceId === input.ownerWorkspaceId ? 'requested_workspace' : 'shared_global_index',

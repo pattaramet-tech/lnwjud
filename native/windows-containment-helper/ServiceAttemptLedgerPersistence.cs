@@ -72,13 +72,13 @@ internal sealed class ServiceAttemptLedgerPersistence
         EnsureNoReparsePoints(this.filename);
     }
 
-    internal PersistedServiceAttempt[] Load(bool requireLegacySchema = false)
+    internal PersistedServiceAttempt[] Load(bool requireLegacySchema = false, bool requireObservablePresence = false)
     {
         EnsureNoReparsePoints(filename);
-        if (requireLegacySchema)
+        if (requireLegacySchema || requireObservablePresence)
         {
             // File.Exists suppresses access errors. An unverifiable store is
-            // not an empty store when authorizing a destructive transition.
+            // not an empty store for recovery or a destructive transition.
             try { _ = File.GetAttributes(filename); }
             catch (FileNotFoundException) { return []; }
         }
@@ -95,6 +95,7 @@ internal sealed class ServiceAttemptLedgerPersistence
             if (document.SchemaVersion is not (1 or LegacySchemaVersion or WitnessSchemaVersion)
                 || requireLegacySchema && document.SchemaVersion == WitnessSchemaVersion
                 || document.Attempts is null || document.Attempts.Length > MaximumAttempts
+                || requireObservablePresence && document.Attempts.Length == 0
                 || document.SchemaVersion == 1 && document.Attempts.Any(attempt => attempt.Request.RegistryOnly))
                 throw new InvalidDataException("ATTEMPT_STORE_SCHEMA_INVALID");
             return document.Attempts;

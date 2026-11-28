@@ -28,12 +28,14 @@ describe('Windows managed writer binding registration', () => {
     expect(await fixture({ identity: binding, phase: 6, reservationHeld: false }).authority.registerManagedWriter(binding)).toBeUndefined();
   });
 
-  it('preserves a symbolic native refusal without inventing terminal proof', async () => {
-    const f = fixture(undefined);
-    f.request.mockRejectedValue(new Error('SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED'));
-    expect(await f.authority.inspect({ binding })).toEqual({ state: 'termination_unknown', binding, reason: 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED' });
-    expect(await f.authority.abortBeforeLaunch({ binding })).toMatchObject({ state: 'termination_unknown', reason: 'SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED' });
-  });
+  it.each(['SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED', 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING'])(
+    'preserves native refusal %s without inventing terminal proof', async (reason) => {
+      const f = fixture(undefined);
+      f.request.mockRejectedValue(new Error(reason));
+      expect(await f.authority.inspect({ binding })).toEqual({ state: 'termination_unknown', binding, reason });
+      expect(await f.authority.abortBeforeLaunch({ binding })).toMatchObject({ state: 'termination_unknown', reason });
+    },
+  );
 });
 
 describe('Windows service interrupted restart contract', () => {

@@ -324,7 +324,7 @@ internal sealed class ServiceAttemptLedger
     private Entry? ReadManagedWitness(ServiceAttemptIdentity identity, string callerSid)
     {
         if (persistence is null) return null;
-        var records = persistence.ManagedWriterWitness(identity.AttemptId).Load();
+        var records = persistence.ManagedWriterWitness(identity.AttemptId).Load(requireObservablePresence: true);
         if (records.Length == 0) return null;
         if (records.Length != 1) throw new IOException("SERVICE_WRITER_WITNESS_INVALID");
         var stored = records[0];
@@ -472,7 +472,8 @@ internal sealed class ServiceAttemptLedger
                     }
                 }
                 var witness = ReadManagedWitness(identity, callerSid)
-                    ?? throw new IOException("SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
+                    ?? throw new IOException(persistence is not null && !attempts.ContainsKey(identity.AttemptId)
+                        ? "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING" : "SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
                 if (witness.Request.HoldForImport) throw new IOException("SERVICE_RECOVERY_IMPORT_HOLD_UNVERIFIED");
                 if (IsVerifiedWitness(witness)) return RestoreVerifiedWitness(witness);
                 if (witness.Phase == ServiceAttemptPhase.AdmissionRegistered) return AbortRegisteredWitness(witness);
@@ -811,6 +812,42 @@ internal sealed class ServiceAttemptLedger
         if (entry.Request.PublicationCommitted) throw new IOException("SERVICE_IMPORT_PUBLICATION_ALREADY_COMMITTED");
     }
 
+    // Legacy imports predate protected managed-writer witnesses. Only a real
+    // failed terminal row and service-owned nonpublication proof may clear them.
+    // Keep the existing schema and observed terminal outcome unchanged.
+    internal static bool IsLegacyRepositoryImport(ServiceAttemptIdentity identity) =>
+        identity.Generation == 1 && identity.TaskId == identity.AttemptId
+        && identity.ReservationId == identity.AttemptId
+        && identity.AttemptId.StartsWith("repository-import-", StringComparison.Ordinal)
+        && Guid.TryParseExact(identity.AttemptId["repository-import-".Length..], "D", out _);
+
+    internal ServiceAttemptObservation AbortFailedLegacyImport(ServiceAttemptIdentity identity, string callerSid,
+        Action verifyPinnedNonpublication)
+    {
+        lock (gate)
+        {
+            var entry = Require(identity, callerSid);
+            if (!IsLegacyRepositoryImport(identity) || persistence is null || entry.Request.RegistryOnly
+                || entry.Request.Shared || entry.Request.NativeDispatchBootId is not null
+                || !String.Equals(entry.Request.ReservationKey, GlobalReservationKey, StringComparison.OrdinalIgnoreCase)
+                || entry.Phase != ServiceAttemptPhase.TerminalVerified
+                || entry.Outcome != ServiceProcessOutcome.Completed || entry.ExitCode is null or 0
+                || entry.ActiveProcesses != 0 || entry.TargetPid is null || entry.Reason is not null
+                || entry.Request.PublicationCommitted
+                || !(entry.Request.HoldForImport && entry.ReservationHeld
+                    || !entry.Request.HoldForImport && !entry.ReservationHeld && entry.Request.CancellationRequested))
+                throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_UNVERIFIED");
+            RequireAbsentJob(identity);
+            verifyPinnedNonpublication();
+            if (!entry.ReservationHeld) return Observe(entry);
+            // One durable commit; no intermediate state with an unprotected import.
+            entry.Request = entry.Request with { HoldForImport = false, CancellationRequested = true };
+            entry.ReservationHeld = false;
+            Persist();
+            return Observe(entry);
+        }
+    }
+
     internal void CompleteImportReservation(ServiceAttemptIdentity identity, string callerSid)
     {
         lock (gate)
@@ -853,7 +890,8 @@ internal sealed class ServiceAttemptLedger
             if (IsManagedWriter(identity) && !attempts.ContainsKey(identity.AttemptId))
             {
                 var witness = ReadManagedWitness(identity, callerSid)
-                    ?? throw new IOException("SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
+                    ?? throw new IOException(persistence is not null && !attempts.ContainsKey(identity.AttemptId)
+                        ? "SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING" : "SERVICE_RECOVERY_NATIVE_BINDING_REQUIRED");
                 if (witness.Request.HoldForImport) throw new IOException("SERVICE_RECOVERY_IMPORT_HOLD_UNVERIFIED");
                 if (IsVerifiedWitness(witness)) return RestoreVerifiedWitness(witness);
                 if (witness.Phase == ServiceAttemptPhase.AdmissionRegistered) return Observe(witness);

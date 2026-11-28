@@ -35,6 +35,7 @@ internal sealed class RepositoryImportAnchor : IDisposable {
  readonly List<SafeFileHandle> ancestors = new List<SafeFileHandle>();
  SafeFileHandle stage;
  SafeFileHandle guard;
+ SafeFileHandle abortDestination;
  SafeFileHandle parent;
  readonly uint volumeSerial;
  readonly string parentPath;
@@ -139,6 +140,22 @@ internal sealed class RepositoryImportAnchor : IDisposable {
   return identity;
  }
 
+ // Abort never requests DELETE access, creates a guard, or renames anything.
+ // Keep the distinct existing destination open without FILE_SHARE_DELETE
+ // until the protected ledger commit has finished.
+ public void PinDistinctDestinationForAbort(string stagePath) {
+  if(state!=AnchorState.Prepared || publicationAccess || abortDestination!=null || guard!=null)
+   throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_ANCHOR_INVALID");
+  if(!String.Equals(FinalPath(stage),Path.GetFullPath(stagePath),StringComparison.OrdinalIgnoreCase))
+   throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_STAGE_CHANGED");
+  abortDestination=OpenRelative(parent,DestinationName,false);
+  CheckDirectory(abortDestination);
+  if(RequireNtfs(abortDestination)!=volumeSerial
+     || !String.Equals(FinalPath(abortDestination),DestinationPath,StringComparison.OrdinalIgnoreCase)
+     || Identity(abortDestination)==Identity(stage))
+   throw new IOException("SERVICE_LEGACY_IMPORT_ABORT_DESTINATION_UNVERIFIED");
+ }
+
  public string ReadPublishedIdentity() {
   if(state==AnchorState.Disposed)throw new ObjectDisposedException("RepositoryImportAnchor");
   if(state==AnchorState.Prepared)throw new InvalidOperationException("IMPORT_NOT_PUBLISHED");
@@ -212,6 +229,7 @@ internal sealed class RepositoryImportAnchor : IDisposable {
  public void Dispose() {
   if(state==AnchorState.Disposed)return;
   state=AnchorState.Disposed;
+  if(abortDestination!=null)abortDestination.Dispose();
   if(stage!=null)stage.Dispose();
   if(guard!=null)guard.Dispose();
   for(int i=ancestors.Count-1;i>=0;i--)ancestors[i].Dispose();
