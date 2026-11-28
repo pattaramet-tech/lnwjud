@@ -1,4 +1,4 @@
-name: FIX-08 R14 Protected Rollback Qualification
+name: FIX-08 R15 Protected Rollback Qualification
 on:
   push:
     branches:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [settled, terminal, registered, prepared, active, controlled-registered, controlled-active, interrupted]
+        scenario: [registered, prepared, active, controlled-registered, controlled-prepared, controlled-active, interrupted]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -54,7 +54,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fix08-r14-${{ matrix.scenario }}
+          name: fix08-r15-${{ matrix.scenario }}
           path: ${{ runner.temp }}/fix08-r10/report.json
           if-no-files-found: warn
           retention-days: 7

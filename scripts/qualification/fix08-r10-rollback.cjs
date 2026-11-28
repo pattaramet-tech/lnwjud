@@ -11,13 +11,13 @@ if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' ||
     process.env.GITHUB_REPOSITORY !== 'pattaramet-tech/lnwjud' ||
     process.env.GITHUB_REF !== 'refs/heads/test/fix08-r10-rollback') throw Error('HOSTED_RUNNER_REQUIRED');
 const scenario = process.env.FIX08_R10_SCENARIO;
-assert.ok(['settled','terminal','registered','prepared','active','controlled-registered','controlled-active','interrupted'].includes(scenario));
+assert.ok(['settled','terminal','registered','prepared','active','controlled-registered','controlled-prepared','controlled-active','interrupted'].includes(scenario));
 const root = path.join(process.env.RUNNER_TEMP, 'fix08-r10');
 const install = path.join(process.env.ProgramFiles, 'lnwjud');
 const helper = path.join(install, 'resources','native-containment','lnwjud-containment.exe');
 const store = path.join(process.env.ProgramData, 'lnwjud-containment');
 const ledger = path.join(store, 'attempts.json');
-const report = { scenario, sourceHead: '454400f40999eebdabde55ef754d7cb7b94bf64e', checks: [], result: 'FAIL' };
+const report = { scenario, sourceHead: '454400f40999eebdabde55ef754d7cb7b94bf64e', launcherSourceHead: 'e6fa4f5f132884010b4478726fd5d083075c1288', checks: [], result: 'FAIL' };
 const reportPath = path.join(root, 'report.json');
 const hash = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const exists = f => fs.existsSync(f);
@@ -64,10 +64,11 @@ function controlledRollback() {
   record('controlled_launcher',{exitCode:r.status,stdout:r.stdout,stderr:r.stderr});
   return r;
 }
-function preflight() {
+function preflight(expectedReason) {
   const r=spawnSync(helper,['service-rollback-preflight'],{windowsHide:true,timeout:45000,encoding:'utf8'});
   if(r.error || r.signal || r.status===null) throw Error('PREFLIGHT_EXECUTION_FAILED '+String(r.error||r.signal));
   record('preflight',{exitCode:r.status,stdout:r.stdout,stderr:r.stderr});
+  if(expectedReason) assert.equal(r.stdout.trim(),expectedReason);
   return r.status;
 }
 function requireInstalled(version) {
@@ -170,10 +171,10 @@ try {
     assert.deepEqual(snapshot().witnesses,before.witnesses);
     record('settled_reupgrade',snapshot());
   } else {
-    if(['active','controlled-active','prepared'].includes(scenario)) {
+    if(['active','controlled-active','prepared','controlled-prepared'].includes(scenario)) {
       const op=operation();
       assert.equal(ok('prepare',id,{operation:op}).phase,0);
-      if(scenario==='prepared') {
+      if(scenario.includes('prepared')) {
         assert.equal(ok('inspect',id).phase,0);
         record('prepared_schema3',snapshot());
       } else {
@@ -184,19 +185,39 @@ try {
       }
     }
     const before=snapshot();
+    // Establish the exact native refusal independently before exercising either
+    // route. The call itself must not mutate service identity, store or fence.
+    assert.equal(preflight('SERVICE_REMOVE_ATTEMPTS_UNRESOLVED'),125);
+    assert.deepEqual(snapshot(),before);
+    assert.equal(ok('inspect',id).phase,scenario.includes('prepared')?0:scenario.includes('active')?3:6);
+    record('native_preflight_refused_before_mutation',true);
     let result;
     if(scenario.startsWith('controlled-')) {
       const launch=controlledRollback();
       result=launch.status;
       assert.match(launch.stderr,/ROLLBACK_PREFLIGHT_REFUSED_125/);
-    } else result=setup('fix07');
+    } else {
+      // The historical installer may retry a refused uninstaller or present a
+      // modal dialog even in silent mode. Capture the actual post-timeout state,
+      // while the active fixture is still alive. Timeout is never a passing test.
+      const executable=path.join(root,'fix07','lnwjud-Setup-5.9.6.exe');
+      const direct=spawnSync(executable,['/S','/allusers'],{windowsHide:true,timeout:60000,encoding:'utf8'});
+      if(direct.error || direct.signal || direct.status===null) {
+        const afterTimeout=snapshot();
+        record('direct_rollback_incomplete',{error:String(direct.error||direct.signal),before,after:afterTimeout});
+        assert.deepEqual(afterTimeout,before,'incomplete direct rollback changed system');
+        assert.equal(ok('inspect',id).phase,scenario.includes('prepared')?0:scenario.includes('active')?3:6);
+        throw Error('DIRECT_ROLLBACK_NOT_QUALIFIED: no bounded installer refusal');
+      }
+      result=direct.status;
+    }
     const after=snapshot();
     record('unsafe_rollback_observation',{exitCode:result,before,after});
     // Refusal after replacing the service/image or changing the ledger is a
     // FAIL, even when the installer exits nonzero. Never repair the fixture.
     assert.notEqual(result,0,'unsafe rollback was accepted');
     assert.deepEqual(after,before,'unsafe rollback changed system before refusal');
-    assert.equal(ok('inspect',id).phase,scenario==='prepared'?0:scenario.includes('active')?3:6);
+    assert.equal(ok('inspect',id).phase,scenario.includes('prepared')?0:scenario.includes('active')?3:6);
     assert.equal(snapshot().fence,null);
     record('unsafe_rollback_refused_before_mutation',true);
   }
