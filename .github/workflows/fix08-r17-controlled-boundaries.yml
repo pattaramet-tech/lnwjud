@@ -1,0 +1,28 @@
+name: FIX-08 R17 Controlled Rollback Boundaries
+on:
+  push:
+    branches:
+      - test/fix08-r17-final-qualification
+permissions:
+  contents: read
+jobs:
+  native-boundaries:
+    if: github.repository == 'pattaramet-tech/lnwjud' && github.ref == 'refs/heads/test/fix08-r17-final-qualification'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify hosted runner and build test-only native fixtures
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'HOSTED_RUNNER_REQUIRED' }
+          dotnet build native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release --disable-build-servers -p:UseSharedCompilation=false
+          if ($LASTEXITCODE -ne 0) { throw 'NATIVE_FIXTURE_BUILD_FAILED' }
+      - name: Controlled removal boundary fixtures
+        shell: pwsh
+        run: |
+          dotnet run --project native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release --no-build --no-restore -- --controlled-rollback-qualification
+          if ($LASTEXITCODE -ne 0) { throw 'NATIVE_FIXTURE_FAILED' }

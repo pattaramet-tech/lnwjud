@@ -89,6 +89,14 @@ internal static class NativeTests
 
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--controlled-rollback-qualification")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            TestManualRemovalFence();
+            TestControlledRemovalBoundaries();
+            Console.WriteLine("CONTROLLED_ROLLBACK_NATIVE_BOUNDARIES_PASS");
+            return 0;
+        }
         if (args.Length > 0 && args[0] is "mcp-stdio-owner" or "mcp-stdio-proxy" or "service-rpc")
         {
             var fixturePipe = Path.Combine(AppContext.BaseDirectory, "mcp-service-test.pipe");
@@ -896,6 +904,86 @@ internal static class NativeTests
             ExpectFailure<IOException>(() => ledger.AssertRemovalSafe(), "SERVICE_REMOVE_LEDGER_UNVERIFIED");
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    private static void TestControlledRemovalBoundaries()
+    {
+        // Isolated native ledger fixtures only. Never touch the production store,
+        // register a service, simulate a receipt for a real task or release a hold.
+        foreach (var scenario in new[] { "dispatch", "unknown", "import-hold", "missing-witness", "collision" })
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "lnwjud-removal-" + scenario + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var store = Path.Combine(directory, "attempts.json");
+                var persistence = new ServiceAttemptLedgerPersistence(store);
+                var ledger = new ServiceAttemptLedger(persistence);
+                var sid = WindowsIdentity.GetCurrent().User!.Value;
+                var request = NewServiceAttemptRequest(Guid.NewGuid().ToString("D"), ServiceAttemptLedger.GlobalReservationKey)
+                    with { Shared = true, AuthenticatedCallerSid = sid };
+                request = request with { Identity = request.Identity with { ReservationId = "managed-writer-" + Guid.NewGuid().ToString("D") } };
+                request = request with { Identity = ledger.RegisterManagedWriter(request.Identity, sid).Identity };
+
+                var reason = "SERVICE_REMOVE_ATTEMPTS_UNRESOLVED";
+                if (scenario is "missing-witness" or "collision")
+                {
+                    ledger.AbortBeforeLaunch(request with { OperationDigest = request.Identity.RequestDigest });
+                    if (scenario == "missing-witness")
+                    {
+                        // Remove a disposable witness only, while retaining its main row.
+                        File.Delete(Directory.GetFiles(directory, "managed-writer-witness-*.json").Single());
+                        reason = "SERVICE_REMOVE_WITNESS_UNVERIFIED";
+                    }
+                    else reason = "SERVICE_RECOVERY_JOB_UNVERIFIED";
+                }
+                else
+                {
+                    ledger.Prepare(request);
+                    if (!ledger.TryCommitDispatch(request.Identity, sid, request.OperationDigest))
+                        throw new Exception("Fixture dispatch not committed");
+                    if (scenario == "unknown")
+                    {
+                        ledger = new ServiceAttemptLedger(persistence);
+                        if (ledger.Inspect(request.Identity, sid).Phase != ServiceAttemptPhase.TerminationUnknown)
+                            throw new Exception("Fixture did not restore unknown phase");
+                    }
+                    if (scenario == "import-hold")
+                    {
+                        ledger.AcquireImportReservation(request.Identity, sid);
+                        // Synthetic terminal receipt is confined to this disposable
+                        // ledger; publication hold must remain despite terminal phase.
+                        ledger.RecordTerminal(request.Identity, sid, ServiceProcessOutcome.Completed, 0, 0);
+                        if (ledger.Release(request.Identity, sid) != ReservationRelease.Retained)
+                            throw new Exception("Fixture import hold was released");
+                    }
+                }
+
+                var snapshot = Directory.GetFiles(directory, "*.json").ToDictionary(
+                    file => file, file => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file))));
+                var admission = new WindowsContainmentService.RemovalAdmission(ledger.HasRemovalFence);
+                // Create an unrelated real named Job only for the collision
+                // fixture; it must stay alive through the refusal.
+                using var foreign = scenario == "collision"
+                    ? ContainedProcess.Start(Executable, ["sleep", "30000"], Environment.CurrentDirectory,
+                        false, EnvironmentBlock, jobName: ContainedProcess.GetJobName(request.Identity.AttemptId))
+                    : null;
+                try
+                {
+                    ExpectFailure<IOException>(() => admission.Freeze(ledger.AssertRemovalSafe, ledger.FenceRemoval), reason);
+                    if (ledger.HasRemovalFence || snapshot.Count != Directory.GetFiles(directory, "*.json").Length
+                        || snapshot.Any(pair => !File.Exists(pair.Key) || pair.Value != Convert.ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(pair.Key)))))
+                        throw new Exception("Refusal mutated fixture evidence: " + scenario);
+                    if (foreign is not null && foreign.ActiveProcesses == 0)
+                        throw new Exception("Removal preflight affected unrelated Job");
+                    using (admission.Enter()) { }
+                    Console.WriteLine("PASS CONTROLLED_REMOVAL_REFUSAL " + scenario + " " + reason);
+                }
+                finally { foreign?.Cancel(); }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
     }
 
     private static void TestManagedWriterRegistration()
