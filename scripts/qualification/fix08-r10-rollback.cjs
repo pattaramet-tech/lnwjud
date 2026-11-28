@@ -11,13 +11,13 @@ if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' ||
     process.env.GITHUB_REPOSITORY !== 'pattaramet-tech/lnwjud' ||
     process.env.GITHUB_REF !== 'refs/heads/test/fix08-r10-rollback') throw Error('HOSTED_RUNNER_REQUIRED');
 const scenario = process.env.FIX08_R10_SCENARIO;
-assert.ok(['settled','registered','active'].includes(scenario));
+assert.ok(['settled','terminal','registered','prepared','active','controlled-registered','controlled-active','interrupted'].includes(scenario));
 const root = path.join(process.env.RUNNER_TEMP, 'fix08-r10');
 const install = path.join(process.env.ProgramFiles, 'lnwjud');
 const helper = path.join(install, 'resources','native-containment','lnwjud-containment.exe');
 const store = path.join(process.env.ProgramData, 'lnwjud-containment');
 const ledger = path.join(store, 'attempts.json');
-const report = { scenario, checks: [], result: 'FAIL' };
+const report = { scenario, sourceHead: '454400f40999eebdabde55ef754d7cb7b94bf64e', checks: [], result: 'FAIL' };
 const reportPath = path.join(root, 'report.json');
 const hash = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const exists = f => fs.existsSync(f);
@@ -37,6 +37,8 @@ function service() {
 function snapshot() {
   return { service:service(), helper:exists(helper)?hash(helper):null,
     launcher:exists(path.join(install,'lnwjud.exe'))?hash(path.join(install,'lnwjud.exe')):null,
+    uninstaller:exists(path.join(install,'uninstall.exe'))?hash(path.join(install,'uninstall.exe')):null,
+    fence:exists(path.join(store,'manual-removal-fence-v1'))?hash(path.join(store,'manual-removal-fence-v1')):null,
     ledger:exists(ledger)?hash(ledger):null,
     schema:exists(ledger)?json(ledger).schemaVersion:null,
     witnesses:exists(store)?Object.fromEntries(fs.readdirSync(store).filter(n=>/^managed-writer-witness-.*\.json$/.test(n)).sort().map(n=>[n,hash(path.join(store,n))])):{} };
@@ -46,6 +48,26 @@ function setup(version) {
   const exe=path.join(root,version,'lnwjud-Setup-5.9.6.exe');
   const r=spawnSync(exe,['/S','/allusers'],{windowsHide:true,timeout:180000,encoding:'utf8'});
   if(r.error || r.signal || r.status===null) throw Error('INSTALLER_EXECUTION_FAILED '+String(r.error||r.signal));
+  return r.status;
+}
+function controlledRollback() {
+  const launcher=path.join(__dirname,'controlled-fix07-rollback.ps1');
+  const rollback=path.join(root,'fix07','lnwjud-Setup-5.9.6.exe');
+  const literal = value => "'" + value.replace(/'/g,"''") + "'";
+  const command = "& " + literal(launcher) + " -RollbackSetup " + literal(rollback)
+    + " -ExpectedCurrentHelperSha256 " + literal(hash(helper)) + " -Confirm:$false";
+  const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',command],
+    {windowsHide:true,timeout:240000,encoding:'utf8'});
+  // Use an explicit script invocation in a separate process; nonzero is a refusal
+  // only if the expected protected preflight reason is actually observed.
+  if(r.error || r.signal || r.status===null) throw Error('CONTROLLED_LAUNCH_FAILED '+String(r.error||r.signal));
+  record('controlled_launcher',{exitCode:r.status,stdout:r.stdout,stderr:r.stderr});
+  return r;
+}
+function preflight() {
+  const r=spawnSync(helper,['service-rollback-preflight'],{windowsHide:true,timeout:45000,encoding:'utf8'});
+  if(r.error || r.signal || r.status===null) throw Error('PREFLIGHT_EXECUTION_FAILED '+String(r.error||r.signal));
+  record('preflight',{exitCode:r.status,stdout:r.stdout,stderr:r.stderr});
   return r.status;
 }
 function requireInstalled(version) {
@@ -106,12 +128,39 @@ try {
   assert.equal(json(ledger).schemaVersion,3);
   assert.ok(exists(witnessFile(id)));
   record('admission_registered_schema3',snapshot());
-  if(scenario==='settled') {
-    assertSettled(abort(id));
+  if(['settled','terminal','interrupted'].includes(scenario)) {
+    if(scenario==='terminal') {
+      const op=operation(); op.args=['-NoProfile','-NonInteractive','-Command','exit 0'];
+      ok('prepare',id,{operation:op}); ok('run',id,{operation:op});
+      const deadline=Date.now()+45000;
+      let state;
+      do {
+        state=ok('inspect',id);
+        if(state.phase===4 && state.reservationHeld===false) break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250);
+      } while(Date.now()<deadline);
+      assert.equal(state.phase,4); assert.equal(state.reservationHeld,false);
+      record('terminal_verified',state);
+    } else assertSettled(abort(id));
     assert.equal(json(ledger).schemaVersion,2);
     const before=snapshot();
     const expected=ok('inspect',id);
-    assert.equal(setup('fix07'),0); requireInstalled('fix07');
+    if(scenario==='interrupted') {
+      assert.equal(preflight(),0);
+      const fenced=snapshot();
+      assert.ok(fenced.fence); assert.equal(fenced.ledger,before.ledger);
+      assert.deepEqual(fenced.witnesses,before.witnesses);
+      const denied=rpc('register_managed_writer',binding());
+      assert.equal(denied.ok,false); assert.equal(denied.error,'SERVICE_REMOVE_ADMISSION_FENCED');
+      assert.deepEqual(snapshot(),fenced);
+      assert.equal(preflight(),0); assert.deepEqual(snapshot(),fenced);
+      record('interrupted_before_installer_admission_fenced',fenced);
+      const result=controlledRollback();
+      assert.equal(result.status,0);
+      assert.match(result.stdout,/CONTROLLED_FIX07_ROLLBACK_VERIFIED/);
+    } else assert.equal(setup('fix07'),0);
+    requireInstalled('fix07');
+    assert.equal(snapshot().fence,null);
     assert.deepEqual(ok('inspect',id),expected);
     assert.deepEqual(ok('inspect',legacy),legacyBefore);
     assert.deepEqual(snapshot().witnesses,before.witnesses);
@@ -121,23 +170,34 @@ try {
     assert.deepEqual(snapshot().witnesses,before.witnesses);
     record('settled_reupgrade',snapshot());
   } else {
-    if(scenario==='active') {
+    if(['active','controlled-active','prepared'].includes(scenario)) {
       const op=operation();
       assert.equal(ok('prepare',id,{operation:op}).phase,0);
-      const run=ok('run',id,{operation:op});
-      assert.equal(run.phase,3); assert.equal(run.reservationHeld,true);
-      assert.equal(ok('inspect',id).phase,3);
-      record('active_job_schema3',snapshot());
+      if(scenario==='prepared') {
+        assert.equal(ok('inspect',id).phase,0);
+        record('prepared_schema3',snapshot());
+      } else {
+        const run=ok('run',id,{operation:op});
+        assert.equal(run.phase,3); assert.equal(run.reservationHeld,true);
+        assert.equal(ok('inspect',id).phase,3);
+        record('active_job_schema3',snapshot());
+      }
     }
     const before=snapshot();
-    const result=setup('fix07');
+    let result;
+    if(scenario.startsWith('controlled-')) {
+      const launch=controlledRollback();
+      result=launch.status;
+      assert.match(launch.stderr,/ROLLBACK_PREFLIGHT_REFUSED_125/);
+    } else result=setup('fix07');
     const after=snapshot();
     record('unsafe_rollback_observation',{exitCode:result,before,after});
     // Refusal after replacing the service/image or changing the ledger is a
     // FAIL, even when the installer exits nonzero. Never repair the fixture.
     assert.notEqual(result,0,'unsafe rollback was accepted');
     assert.deepEqual(after,before,'unsafe rollback changed system before refusal');
-    assert.equal(ok('inspect',id).phase,scenario==='active'?3:6);
+    assert.equal(ok('inspect',id).phase,scenario==='prepared'?0:scenario.includes('active')?3:6);
+    assert.equal(snapshot().fence,null);
     record('unsafe_rollback_refused_before_mutation',true);
   }
   report.result='PASS'; save();

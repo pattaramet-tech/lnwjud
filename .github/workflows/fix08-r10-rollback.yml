@@ -1,4 +1,4 @@
-name: FIX-08 R10 Isolated Rollback Qualification
+name: FIX-08 R14 Protected Rollback Qualification
 on:
   push:
     branches:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [settled, registered, active]
+        scenario: [settled, terminal, registered, prepared, active, controlled-registered, controlled-active, interrupted]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,7 +31,7 @@ jobs:
           New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
           $packages = @(
             @{ Name='fix07'; Id='15191259372'; Run='45985876105'; Head='a5f471b90f9b7d0cfcf81a6139eb7371f37381f7'; Archive='4f5262ba777c28b7318dbbb6f5331a6a083873d9619503b260e237c762fcc92b'; Setup='98cfb7579ab43da72beb31681f2ae9d919d0965d819f07eed078d05ed6d8dac5' },
-            @{ Name='fix08'; Id='15220143543'; Run='46041108282'; Head='8c2398639f98fbda1302f7550fe9f7cfcce347b0'; Archive='a4d944c405e9741f4e79df26b14e370e057f22de48cb2d48010face89e105521'; Setup='80cadbe4cfe1d9e96790cbefef9922846d946c8447752b101a02d191fee60429' }
+            @{ Name='fix08'; Id='15265305880'; Run='46148722637'; Head='454400f40999eebdabde55ef754d7cb7b94bf64e'; Archive='158069e9b8dbd7efbfb7168b5222edc761150cdb4f1923bec386177ca58a46ba'; Setup='f3778dc865940186ee4c157746c565a82e9bd504fcb30084544ffdd921249ca2' }
           )
           foreach ($p in $packages) {
             $zip = Join-Path $root ($p.Name + '.zip')
@@ -54,7 +54,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fix08-r10-${{ matrix.scenario }}
+          name: fix08-r14-${{ matrix.scenario }}
           path: ${{ runner.temp }}/fix08-r10/report.json
           if-no-files-found: warn
           retention-days: 7
