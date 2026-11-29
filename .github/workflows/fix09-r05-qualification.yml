@@ -1,0 +1,78 @@
+name: FIX-09 R05 Windows Native Qualification
+on:
+  push:
+    branches: ['test/fix09-r05-qualification']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-qualification:
+    if: github.ref == 'refs/heads/test/fix09-r05-qualification'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify clean exact checkout
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'HEAD_MISMATCH' }
+          if (git status --porcelain) { throw 'DIRTY_CHECKOUT' }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10.15.0
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Build trusted native containment and update worker
+        run: pnpm prepare:containment
+      - run: pnpm prepare:update-worker
+      - name: Verify staged native artifact integrity
+        shell: pwsh
+        run: |
+          $root = 'apps/desktop/build/native-containment'
+          $manifest = Get-Content "$root/manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.schemaVersion -ne 2 -or $manifest.buildId -ne 'lnwjud-containment-v2') { throw 'MANIFEST_INVALID' }
+          $helper = (Get-FileHash "$root/lnwjud-containment.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $pin = (Get-FileHash "$root/lnwjud-containment-pin.node" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $runtime = (Get-FileHash "$root/process-runtime.mjs" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($helper -ne $manifest.sha256 -or $pin -ne $manifest.pinSha256) { throw 'MANIFEST_HASH_MISMATCH' }
+          $generated = Get-Content 'packages/capabilities/src/containment-integrity.generated.ts' -Raw
+          foreach ($hash in @($helper,$pin,$runtime)) { if (-not $generated.Contains($hash)) { throw 'GENERATED_HASH_MISMATCH' } }
+          @{commit=$env:GITHUB_SHA;helper=$helper;pin=$pin;runtime=$runtime} | ConvertTo-Json | Set-Content native-qualification-evidence.json
+      - name: Provision matching protected service on disposable runner
+        shell: pwsh
+        run: ./scripts/prepare-windows-containment-ci.ps1
+      - name: Run native failure boundary suite
+        shell: pwsh
+        run: |
+          dotnet build native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release --disable-build-servers -p:UseSharedCompilation=false
+          if ($LASTEXITCODE -ne 0) { throw 'NATIVE_BUILD_FAILED' }
+          dotnet run --project native/windows-containment-helper/tests/ContainmentNativeTests.csproj -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'NATIVE_TESTS_FAILED' }
+      - name: Run writer recovery and FIX-07 regression
+        run: pnpm exec vitest run packages/shared/src/git-mutation-policy.test.ts packages/mcp-server/src/mutation-policy.test.ts packages/mcp-server/src/tool-registry.test.ts packages/git/src packages/capabilities/src/workspace-writer-admission-recovery.test.ts packages/capabilities/src/workspace-writer-lease.test.ts packages/capabilities/src/shared-managed-writer-admission.test.ts packages/process/src/windows-native-authority-service.test.ts --fileParallelism=false
+      - name: Build workspace packages used by desktop acceptance
+        run: pnpm --filter '@lnwjud/cli...' build
+      - name: Verify native helper still matches installed service
+        shell: pwsh
+        run: |
+          $expected = (Get-Content native-qualification-evidence.json -Raw | ConvertFrom-Json).helper
+          $staged = (Get-FileHash 'apps/desktop/build/native-containment/lnwjud-containment.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $staged) { throw 'NATIVE_HELPER_CHANGED_AFTER_BUILD' }
+      - name: Run complete desktop concurrency acceptance
+        run: pnpm --filter @lnwjud/desktop exec vitest run --config vitest.config.ts tests/multi-workspace-concurrency-acceptance.test.ts --fileParallelism=false
+      - name: Upload native qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fix09-r05-native-evidence-${{ github.sha }}
+          path: native-qualification-evidence.json
+          if-no-files-found: warn
+          retention-days: 7
