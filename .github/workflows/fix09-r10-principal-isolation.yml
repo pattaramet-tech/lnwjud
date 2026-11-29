@@ -1,0 +1,25 @@
+name: FIX-09 R10 Independent Principal Fixture
+on:
+  push:
+    branches: ['test/fix09-r10-principal-isolation']
+permissions:
+  contents: read
+jobs:
+  principal-fixture:
+    if: github.ref == 'refs/heads/test/fix09-r10-principal-isolation'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'HEAD_MISMATCH' }
+          if (git status --porcelain) { throw 'DIRTY_CHECKOUT' }
+      - name: Run independent Windows principal fixture
+        shell: powershell
+        env:
+          LNWJUD_R10_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./native/fixtures/independent-principal/run-hosted.ps1
