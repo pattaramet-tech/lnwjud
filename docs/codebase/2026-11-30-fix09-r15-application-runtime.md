@@ -33,3 +33,16 @@ Local: 80 tests passed, 4 existing native integration tests failed before
 launch (missing local native package manifest). Bundle, argument guard and
 PowerShell parser passed. Native qualification moved to disposable hosted
 runner; no installed runtime modification. Hosted result pending.
+
+## R15R2: filtered-environment path guard
+Hosted run 46415372907 failed before readiness: native terminal exit 11,
+child entry present, path validation not reached. A local paired read-only
+probe with the same filtered environment reproduced exit 11 without
+SystemDrive and exit 12 (deliberate identity rejection) with SystemDrive.
+The fixture child now derives the missing drive from Environment.SystemDirectory
+and sets it for that process only, before the unchanged CommonApplicationData
+guard. No production environment allowlist change. Three local non-mutating
+probes passed: valid fixture-shaped path with/without SystemDrive (exit 12),
+invalid path (exit 11); no directories created. C# build and parser passed.
+CI repeats the three probes before protected native application execution.
+Full native integration remains pending.

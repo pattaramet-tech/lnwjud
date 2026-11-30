@@ -50,6 +50,9 @@ jobs:
         run: ./scripts/prepare-windows-containment-ci.ps1
       - name: Build credentialed native fixture child
         run: dotnet build native/fixtures/independent-principal/child/PrincipalWriter.csproj -c Release
+      - name: Verify filtered environment path guard
+        shell: powershell
+        run: ./native/fixtures/independent-principal/test-filtered-environment.ps1
       - name: Bundle fixture client with generated trust constants
         run: node native/fixtures/independent-principal/build-application-runtime-fixture.mjs
       - name: Run native independent writer fixture

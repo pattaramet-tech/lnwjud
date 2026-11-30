@@ -32,6 +32,17 @@ internal static class Program
         // Bounded diagnostics for the protected-service fixture; no paths or identities logged.
         Trace("R14_CHILD_ENTRY");
         if (args.Length != 4 && args.Length != 5 && args.Length != 6 && args.Length != 7) return 10;
+        // The production ProcessManager deliberately filters SystemDrive.
+        // Windows known-folder expansion may otherwise fail in this child.
+        // Restore the OS-derived drive only in this disposable fixture process;
+        // never trust argv or relax the CommonApplicationData path boundary.
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SystemDrive")))
+        {
+            string? systemRoot = Path.GetPathRoot(Environment.SystemDirectory);
+            if (systemRoot is null || systemRoot.Length != 3 || !char.IsAsciiLetter(systemRoot[0])
+                || systemRoot[1] != ':' || systemRoot[2] != '\\') return 20;
+            Environment.SetEnvironmentVariable("SystemDrive", systemRoot[..2], EnvironmentVariableTarget.Process);
+        }
         string root = Path.GetFullPath(args[0]), own = Path.GetFullPath(args[1]), other = Path.GetFullPath(args[2]);
         if (!string.Equals(Path.GetDirectoryName(root), Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase)
             || !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(root), "^lnwjud-r10-[a-f0-9]{32}$")
