@@ -1,0 +1,213 @@
+# Disposable hosted CI fixture ONLY. Never run on an installed user host.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or
+    $env:LNWJUD_R10_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:GITHUB_REF -ne 'refs/heads/test/fix09-r14-native-integration' -or
+    $env:GITHUB_RUN_ID -notmatch '^\d+$') { throw 'R10_DISPOSABLE_RUNNER_REQUIRED' }
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($id)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'R10_ADMIN_REQUIRED' }
+$service = Get-CimInstance Win32_Service -Filter "Name='LnwjudContainment'"
+$expectedImage = Join-Path $env:ProgramFiles ('lnwjud-ci-' + $env:GITHUB_RUN_ID + '\resources\native-containment\lnwjud-containment.exe')
+if ($null -eq $service -or $service.State -ne 'Running' -or $service.PathName -notlike "*$expectedImage*") { throw 'R14_MATCHING_DISPOSABLE_SERVICE_REQUIRED' }
+$nonce = [guid]::NewGuid().ToString('N')
+$root = Join-Path $env:ProgramData ('lnwjud-r10-' + $nonce)
+$names = @(('r10a' + $nonce.Substring(0,12)), ('r10b' + $nonce.Substring(0,12)))
+$created = [Collections.Generic.List[string]]::new()
+$accounts = @()
+$processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+$createdRoot = $false
+$owner = $id.User
+$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+function Set-FixtureAcl([string]$path, [object[]]$grants) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @($owner,$system,$admins)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl',$inherit,'None','Allow'))
+    }
+    foreach ($grant in $grants) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($grant.Sid,$grant.Rights,$grant.Inherit,'None','Allow'))
+    }
+    [IO.DirectoryInfo]::new($path).SetAccessControl($acl)
+}
+function Snapshot([string]$path, [string]$exclude = '') {
+    $items = @(Get-ChildItem -LiteralPath $path -Recurse -Force | Sort-Object FullName)
+    $lines = @((Get-Acl -LiteralPath $path).Sddl)
+    foreach ($item in $items) {
+        if ($exclude -and $item.FullName -eq $exclude) { continue }
+        $hash = if ($item.PSIsContainer) { 'dir' } else { (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash }
+        $lines += ($item.FullName.Substring($path.Length) + '|' + $hash + '|' + (Get-Acl -LiteralPath $item.FullName).Sddl)
+    }
+    return ($lines -join "`n")
+}
+function Start-Writer($account, [string]$own, [string]$other, [string]$control) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $root 'child\PrincipalWriter.exe'
+    $start.Arguments = ('"{0}" "{1}" "{2}" "{3}" "{4}"' -f $root,$own,$other,$account.Sid.Value,$control)
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.UserName = $account.Name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $account.Password
+    $start.LoadUserProfile = $false
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $start
+    if (-not $proc.Start()) { $proc.Dispose(); throw 'R11_CHILD_START_FAILED' }
+    $processes.Add($proc)
+    $handle = $proc.SafeHandle
+    if ($handle.IsInvalid -or $handle.IsClosed) { throw 'R11_CHILD_HANDLE_INVALID' }
+    return $proc
+}
+function Assert-Ready($proc,$account,[string]$control) {
+    if ($proc.HasExited) { throw "R11_CHILD_EXIT_BEFORE_BARRIER_$($proc.ExitCode)" }
+    $ready = Get-Content -LiteralPath (Join-Path $control 'ready.json') -Raw | ConvertFrom-Json
+    if ($ready.pid -ne $proc.Id -or $ready.sid -ne $account.Sid.Value) { throw 'R11_READY_IDENTITY_MISMATCH' }
+}
+function Complete-Writer($proc,$account,[string]$control) {
+    if (-not $proc.WaitForExit(90000)) { throw 'R11_CHILD_TIMEOUT' }
+    $code = $proc.ExitCode
+    if ($null -eq $code -or $code -ne 0) {
+        $failure = Join-Path $control 'failure.json'
+        if (Test-Path -LiteralPath $failure -PathType Leaf) { Write-Host ('Child fixture diagnostic: ' + (Get-Content -LiteralPath $failure -Raw)) }
+        throw "R11_CHILD_EXIT_$code"
+    }
+    $result = Get-Content -LiteralPath (Join-Path $control 'result.json') -Raw | ConvertFrom-Json
+    if ($result.sid -ne $account.Sid.Value -or $result.pid -ne $proc.Id -or $result.admin -ne $false -or $result.denied -ne 6) { throw 'R11_RESULT_MISMATCH' }
+    Write-Host 'PASS exact child identity and six denied mutations'
+}
+try {
+    if (Test-Path -LiteralPath $root) { throw 'R10_ROOT_EXISTS' }
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $createdRoot = $true
+    Set-FixtureAcl $root @()
+    foreach ($name in $names) {
+        if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'R10_ACCOUNT_EXISTS' }
+        $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + '!Aa7') -AsPlainText -Force
+        $user = New-LocalUser -Name $name -Password $password -Description 'Disposable R10 CI fixture'
+        $created.Add($name)
+        $usersGroup = Get-LocalGroup -SID 'S-1-5-32-545'
+        if (-not @(Get-LocalGroupMember -Group $usersGroup | Where-Object {$_.SID.Value -eq $user.SID.Value}).Count) { Add-LocalGroupMember -Group $usersGroup -Member $user }
+        $accounts += [pscustomobject]@{Name=$name;Password=$password;Sid=$user.SID}
+    }
+    if ($accounts[0].Sid.Value -eq $accounts[1].Sid.Value) { throw 'R10_SID_COLLISION' }
+    Set-FixtureAcl $root @(
+        @{Sid=$accounts[0].Sid;Rights='ReadAndExecute';Inherit=$inherit},
+        @{Sid=$accounts[1].Sid;Rights='ReadAndExecute';Inherit=$inherit}
+    )
+    $childSource = Join-Path $PSScriptRoot 'child\bin\Release\net8.0-windows'
+    if (-not (Test-Path -LiteralPath (Join-Path $childSource 'PrincipalWriter.exe') -PathType Leaf)) { throw 'R10_COMPILED_CHILD_MISSING' }
+    Copy-Item -LiteralPath $childSource -Destination (Join-Path $root 'child') -Recurse
+    $old = Join-Path $root 'old'
+    $new = Join-Path $root 'new'
+    foreach ($pair in @(@{Path=$old;Account=$accounts[0]},@{Path=$new;Account=$accounts[1]})) {
+        New-Item -ItemType Directory -Path $pair.Path | Out-Null
+        Set-FixtureAcl $pair.Path @(@{Sid=$pair.Account.Sid;Rights='Modify';Inherit=$inherit})
+        [IO.File]::WriteAllText((Join-Path $pair.Path 'existing.txt'),'initial')
+    }
+    $oldControl = Join-Path $root 'control-old'
+    $newControl = Join-Path $root 'control-new'
+    foreach ($pair in @(@{Path=$oldControl;Account=$accounts[0]},@{Path=$newControl;Account=$accounts[1]})) {
+        New-Item -ItemType Directory -Path $pair.Path | Out-Null
+        Set-FixtureAcl $pair.Path @(@{Sid=$pair.Account.Sid;Rights='Modify';Inherit=$inherit})
+    }
+    $historical = Join-Path $root 'historical-fixture.json'
+    [IO.File]::WriteAllText($historical,'{"reservationHeld":true,"terminalProof":"not_observed","fixture":true}')
+    $recordBefore = (Get-FileHash -LiteralPath $historical -Algorithm SHA256).Hash
+    $recordAcl = (Get-Acl -LiteralPath $historical).Sddl
+    $a = Start-Writer $accounts[0] $old $new $oldControl
+    $b = Start-Writer $accounts[1] $new $old $newControl
+    if ($a.Id -eq $b.Id) { throw 'R11_PID_COLLISION' }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not ((Test-Path -LiteralPath (Join-Path $oldControl 'ready.json')) -and (Test-Path -LiteralPath (Join-Path $newControl 'ready.json')))) {
+        if ($a.HasExited -or $b.HasExited) { throw 'R11_CHILD_EXIT_BEFORE_READY' }
+        if ($clock.Elapsed.TotalSeconds -ge 45) { throw 'R11_READY_TIMEOUT' }
+        Start-Sleep -Milliseconds 50
+    }
+    Assert-Ready $a $accounts[0] $oldControl
+    Assert-Ready $b $accounts[1] $newControl
+    foreach ($tree in @($old,$new)) {
+        if ([IO.File]::ReadAllText((Join-Path $tree 'existing.txt')) -ne 'own-write') { throw 'R11_OWN_WRITE_MISSING' }
+    }
+    $oldBefore = Snapshot $old
+    $newBefore = Snapshot $new
+    if ($a.HasExited -or $b.HasExited) { throw 'R11_CHILD_EXIT_BEFORE_RELEASE' }
+    Write-Host 'PASS distinct live children reached common barrier'
+    [IO.File]::WriteAllText((Join-Path $root 'release-cross-checks'),'release')
+    $clock.Restart()
+    while (-not ((Test-Path -LiteralPath (Join-Path $oldControl 'result.json')) -and (Test-Path -LiteralPath (Join-Path $newControl 'result.json')))) {
+        if ($a.HasExited -or $b.HasExited) { throw 'R11_CHILD_EXIT_BEFORE_RESULTS' }
+        if ($clock.Elapsed.TotalSeconds -ge 45) { throw 'R11_RESULT_TIMEOUT' }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($a.HasExited -or $b.HasExited) { throw 'R11_CHILD_EXIT_BEFORE_SNAPSHOT' }
+    if ((Snapshot $old) -cne $oldBefore -or (Snapshot $new) -cne $newBefore) { throw 'R11_WORKSPACE_CHANGED' }
+    if ((Get-FileHash -LiteralPath $historical -Algorithm SHA256).Hash -ne $recordBefore -or (Get-Acl -LiteralPath $historical).Sddl -cne $recordAcl) { throw 'R11_HISTORICAL_RECORD_CHANGED' }
+    if ($a.HasExited -or $b.HasExited) { throw 'R11_CHILD_EXIT_BEFORE_ACK' }
+    Write-Host 'PASS both exact children remained live across all cross-checks'
+    # Both exact credentialed fixture processes are still waiting at exit.
+    foreach ($entry in @(@{Proc=$a;Account=$accounts[0];Control=$oldControl},@{Proc=$b;Account=$accounts[1];Control=$newControl})) {
+        $result = Get-Content -LiteralPath (Join-Path $entry.Control 'result.json') -Raw | ConvertFrom-Json
+        if ($result.sid -ne $entry.Account.Sid.Value -or $result.pid -ne $entry.Proc.Id -or $result.admin -ne $false -or $result.denied -ne 6) { throw 'R12_OBSERVATION_MISMATCH' }
+    }
+    $state = Join-Path $root 'integration-state'
+    New-Item -ItemType Directory -Path $state | Out-Null
+    Set-FixtureAcl $state @()
+    $newState = Join-Path $root 'native-writer-state'
+    New-Item -ItemType Directory -Path $newState | Out-Null
+    Set-FixtureAcl $newState @(@{Sid=$accounts[1].Sid;Rights='Modify';Inherit=$inherit})
+    $bundleSource = Join-Path $PSScriptRoot 'out\native-runtime-fixture.mjs'
+    if (-not (Test-Path -LiteralPath $bundleSource -PathType Leaf)) { throw 'R14_BUNDLE_MISSING' }
+    $bundle = Join-Path $root 'native-runtime-fixture.mjs'
+    Copy-Item -LiteralPath $bundleSource -Destination $bundle
+    $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+    $nodeFixture = Join-Path $root 'node.exe'
+    Copy-Item -LiteralPath $node -Destination $nodeFixture
+    $executionNonce = [guid]::NewGuid().ToString('N')
+    & $nodeFixture $bundle seed $root $owner.Value $env:GITHUB_RUN_ID $executionNonce
+    if ($LASTEXITCODE -ne 0) { throw 'R14_OLD_SEED_FAILED' }
+    # The exact native service client runs as the new principal, not as the
+    # supervisor. Native service authentication supplies the launch token.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $nodeFixture
+    $start.Arguments = ('"{0}" execute "{1}" "{2}" "{3}" "{4}"' -f $bundle,$root,$accounts[1].Sid.Value,$env:GITHUB_RUN_ID,$executionNonce)
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.UserName = $accounts[1].Name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $accounts[1].Password
+    $start.LoadUserProfile = $false
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $start
+    if (-not $proc.Start()) { $proc.Dispose(); throw 'R14_NATIVE_CLIENT_START_FAILED' }
+    $processes.Add($proc)
+    $handle = $proc.SafeHandle
+    if ($handle.IsInvalid -or $handle.IsClosed) { throw 'R14_NATIVE_CLIENT_HANDLE_INVALID' }
+    if (-not $proc.WaitForExit(90000)) { throw 'R14_NATIVE_CLIENT_TIMEOUT' }
+    if ($proc.ExitCode -ne 0) { throw "R14_NATIVE_CLIENT_EXIT_$($proc.ExitCode)" }
+    $verified = Get-Content -LiteralPath (Join-Path $newState 'native-result.json') -Raw | ConvertFrom-Json
+    if ($verified.fixture -ne $true -or $verified.sid -ne $accounts[1].Sid.Value -or $verified.nonce -ne $executionNonce -or $verified.nativeState -ne 'terminal_verified' -or $verified.activeProcesses -ne 0 -or $verified.exitCode -ne 0 -or $verified.childPid -eq $a.Id -or $verified.childPid -eq $b.Id) { throw 'R14_NATIVE_RESULT_MISMATCH' }
+    & $nodeFixture $bundle verify $root $owner.Value $env:GITHUB_RUN_ID $executionNonce
+    if ($LASTEXITCODE -ne 0) { throw 'R14_OLD_VERIFY_FAILED' }
+    $written = Join-Path $new 'managed-authorized-write.txt'
+    if ([IO.File]::ReadAllText($written) -cne $executionNonce) { throw 'R14_AUTHORIZED_WRITE_MISSING' }
+    if ((Snapshot $old) -cne $oldBefore -or (Snapshot $new $written) -cne $newBefore) { throw 'R14_UNEXPECTED_WORKSPACE_CHANGE' }
+    if ((Get-FileHash -LiteralPath $historical -Algorithm SHA256).Hash -ne $recordBefore -or (Get-Acl -LiteralPath $historical).Sddl -cne $recordAcl) { throw 'R14_HISTORICAL_RECORD_CHANGED' }
+    if ($a.HasExited -or $b.HasExited) { throw 'R14_PROBE_EXIT_DURING_NATIVE_WRITE' }
+    Write-Host 'PASS native service terminal proof and distinct-principal write; historical hold unchanged'
+    [IO.File]::WriteAllText((Join-Path $root 'release-exit'),'release')
+    Complete-Writer $a $accounts[0] $oldControl
+    Complete-Writer $b $accounts[1] $newControl
+    Write-Host 'PASS both workspace snapshots and synthetic historical record unchanged'
+    Write-Output 'R14_NATIVE_MANAGED_FIXTURE_PASS'
+} finally {
+    # Only processes launched by this disposable fixture are affected.
+    foreach ($proc in $processes) {
+        if (-not $proc.HasExited) { $proc.Kill(); if (-not $proc.WaitForExit(10000)) { throw 'R11_FIXTURE_TERMINATION_UNVERIFIED' } }
+        $proc.Dispose()
+    }
+    foreach ($name in $created) { Remove-LocalUser -Name $name -ErrorAction Stop }
+    if ($createdRoot -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
