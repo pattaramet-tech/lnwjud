@@ -179,13 +179,37 @@ try {
     $start.Domain = $env:COMPUTERNAME
     $start.Password = $accounts[1].Password
     $start.LoadUserProfile = $false
+    # Explicitly provide only required fixture/system variables; do not
+    # inherit the runner's profile, credentials, or writable temp directory.
+    $privateTemp = Join-Path $newState 'temp'
+    New-Item -ItemType Directory -Path $privateTemp | Out-Null
+    $start.EnvironmentVariables.Clear()
+    foreach ($key in @('SystemRoot','windir','ProgramData','ProgramFiles','ProgramFiles(x86)','SystemDrive','ComSpec','DOTNET_ROOT')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $start.EnvironmentVariables[$key] = $value }
+    }
+    $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot;$env:ProgramFiles\dotnet"
+    $start.EnvironmentVariables['TEMP'] = $privateTemp
+    $start.EnvironmentVariables['TMP'] = $privateTemp
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $start
     if (-not $proc.Start()) { $proc.Dispose(); throw 'R14_NATIVE_CLIENT_START_FAILED' }
     $processes.Add($proc)
     $handle = $proc.SafeHandle
     if ($handle.IsInvalid -or $handle.IsClosed) { throw 'R14_NATIVE_CLIENT_HANDLE_INVALID' }
-    if (-not $proc.WaitForExit(90000)) { throw 'R14_NATIVE_CLIENT_TIMEOUT' }
+    $finished = $proc.WaitForExit(90000)
+    $trace = Join-Path $newState 'native-client-trace.jsonl'
+    if (Test-Path -LiteralPath $trace -PathType Leaf) {
+        if ((Get-Item -LiteralPath $trace).Length -gt 16384) { throw 'R14_TRACE_TOO_LARGE' }
+        foreach ($line in (Get-Content -LiteralPath $trace)) {
+            $entry = $line | ConvertFrom-Json
+            if ($entry.phase -notmatch '^[a-z-]{1,64}$' -or $entry.event -notin @('enter','failure')) { throw 'R14_TRACE_INVALID' }
+            $detail = if ($entry.event -eq 'failure') { $entry.code } else { '' }
+            if ($detail -and $detail -notmatch '^[A-Z0-9_:]{1,256}$') { throw 'R14_TRACE_CODE_INVALID' }
+            Write-Host ("R14_CLIENT_TRACE " + $entry.phase + " " + $entry.event + " " + $detail)
+        }
+    } else { Write-Host 'R14_CLIENT_TRACE_MISSING' }
+    if (-not $finished) { throw 'R14_NATIVE_CLIENT_TIMEOUT' }
     if ($proc.ExitCode -ne 0) { throw "R14_NATIVE_CLIENT_EXIT_$($proc.ExitCode)" }
     $verified = Get-Content -LiteralPath (Join-Path $newState 'native-result.json') -Raw | ConvertFrom-Json
     if ($verified.fixture -ne $true -or $verified.sid -ne $accounts[1].Sid.Value -or $verified.nonce -ne $executionNonce -or $verified.nativeState -ne 'terminal_verified' -or $verified.activeProcesses -ne 0 -or $verified.exitCode -ne 0 -or $verified.childPid -eq $a.Id -or $verified.childPid -eq $b.Id) { throw 'R14_NATIVE_RESULT_MISMATCH' }

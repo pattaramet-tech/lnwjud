@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { DurableShellTaskIndex } from '../../../packages/capabilities/src/durable-shell-task-index.js';
 import { SharedManagedWriterAdmission } from '../../../packages/capabilities/src/shared-managed-writer-admission.js';
@@ -16,6 +17,15 @@ const normalize = (p: string) => path.normalize(p).toLowerCase();
 const readJson = async (p: string) => JSON.parse(await readFile(p, 'utf8'));
 const writeJson = async (p: string, value: unknown) => writeFile(p, JSON.stringify(value), {flag:'wx'});
 
+let phase = 'arguments';
+let trace: string | undefined;
+function diagnostic(event: string, code?: string) {
+  if (!trace) return;
+  try { appendFileSync(trace,JSON.stringify({phase,event,...(code ? {code} : {})})+'\n',{encoding:'utf8'}); }
+  catch { /* Diagnostics never authorize release or mask the original failure. */ }
+}
+function step(value: string) { phase=value; diagnostic('enter'); }
+
 async function main() {
   const [mode, rootArg, expectedSid, runId, nonce] = process.argv.slice(2);
   check(process.platform === 'win32' && ['seed','execute','verify'].includes(mode)
@@ -25,11 +35,14 @@ async function main() {
   const programData = process.env.ProgramData ?? process.env.PROGRAMDATA;
   check(programData && normalize(path.dirname(root)) === normalize(programData)
     && /^lnwjud-r10-[a-f0-9]{32}$/.test(path.basename(root)), 'R14_FIXTURE_ROOT_INVALID');
+  if (mode === 'execute') trace=path.join(root,'native-writer-state','native-client-trace.jsonl');
+  step('caller-identity');
   const whoami = execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows','System32','whoami.exe'), ['/user','/fo','csv','/nh'], {encoding:'utf8'});
   check(whoami.match(/S-1-[0-9]+(?:-[0-9]+)+/i)?.[0] === expectedSid,'R14_CALLER_SID_MISMATCH');
   const oldState = path.join(root,'integration-state');
   const newState = path.join(root,'native-writer-state');
   const data = mode === 'execute' ? newState : oldState;
+  step('fixture-paths');
   for (const dir of [root,data]) {
     check((await lstat(dir)).isDirectory() && normalize(await realpath(dir)) === normalize(dir),'R14_ALIAS_REFUSED');
   }
@@ -62,6 +75,7 @@ async function main() {
   }
   // The protected hosted supervisor starts this CLI under the distinct
   // non-admin account. Service RPC must authenticate THIS caller's token.
+  step('native-authority');
   const programFiles = process.env.ProgramFiles ?? process.env.PROGRAMFILES;
   check(programFiles,'R14_PROGRAM_FILES_MISSING');
   const runtime = path.join(programFiles,'lnwjud-ci-'+runId,'resources','native-containment');
@@ -73,6 +87,7 @@ async function main() {
   const admission = new SharedManagedWriterAdmission(tasks,authority,'win32');
   const lease = new SqliteWorkspaceWriterLease(path.join(newState,'leases.sqlite'),Date.now,admission);
   const actor = 'fixture-native-'+expectedSid, session = 'r14-fixture-session', workspace = 'new-fixture';
+  step('lease-acquire');
   const proof = await lease.acquire(workspace,actor,session,180);
   check(proof.ok,'R14_LEASE_REFUSED');
   const callId = 'r14-'+nonce;
@@ -80,21 +95,25 @@ async function main() {
   const taskId = randomUUID();
   const receiptDir = path.join(newState,taskId);
   await mkdir(receiptDir);
+  step('native-registration');
   const entered = await admission.enter({actorClientId:actor,actorSessionId:session,workspaceId:workspace,
     kind:'contained_process',nativeTaskId:taskId,nativeReceiptPath:path.join(receiptDir,'containment.receipt.json')});
   if (!entered.ok) throw new Error('R14_NATIVE_REGISTRATION_REFUSED: '+entered.error.message);
   const binding = entered.value.nativeBinding;
   check(binding,'R14_BINDING_MISSING');
+  step('reservation-check');
   const reservation = await new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const}).diagnostics();
   check(reservation.unresolved_reservations === 1 && reservation.exclusive_writer_blocked,'R14_RESERVATION_NOT_HELD');
   check(!(await lease.acquire(workspace,'competing-client','competing-session',60)).ok,'R14_COMPETING_LEASE_ACCEPTED');
   await writeJson(path.join(newState,'native-start-audit.json'),{fixture:true,kind:'native-fixture-start',historicalTermination:'unknown',binding,nonce});
+  step('native-submit');
   const submission = await authority.submitProcess({
     binding, executable:path.join(root,'child','PrincipalWriter.exe'),
     args:[root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce],
     cwd:target, timeoutMs:15000, maximumOutputBytes:16384,
     environment:{SystemRoot:process.env.SystemRoot,ProgramData:programData,PATH:process.env.PATH,TEMP:process.env.TEMP,TMP:process.env.TMP},
   });
+  step('native-observation');
   let observed = submission.observation;
   const deadline = Date.now()+45000;
   while (observed.state === 'running' && Date.now()<deadline) {
@@ -104,15 +123,26 @@ async function main() {
   // Unknown state is not a terminal receipt. Retain all reservations on failure.
   if (observed.state !== 'terminal_verified') throw new Error('R14_NATIVE_TERMINAL_UNVERIFIED: '+JSON.stringify(observed));
   check(observed.activeProcesses===0 && observed.outcome==='completed' && observed.exitCode===0,'R14_NATIVE_TERMINAL_FAILURE');
+  step('output-verification');
   const result = await readJson(path.join(root,'control-new','managed-result.json'));
   check(result.sid===expectedSid && result.nonce===nonce && result.denied===3 && Number.isSafeInteger(result.pid) && result.pid>0,'R14_CHILD_RESULT_MISMATCH');
   check((await readFile(path.join(target,'managed-authorized-write.txt'),'utf8'))===nonce,'R14_CHILD_OUTPUT_MISMATCH');
+  step('normal-release');
   await entered.value.releaseAfterVerifiedTermination(); // re-inspects protected native proof
   await lease.end(workspace,callId,proof.value.generation);
   check((await lease.release(workspace,actor,session,proof.value)).ok,'R14_LEASE_RELEASE_FAILED');
   const after = await new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const}).diagnostics();
   check(after.unresolved_reservations===0 && !after.exclusive_writer_blocked,'R14_RESERVATION_RELEASE_FAILED');
   await writeJson(path.join(newState,'native-result.json'),{fixture:true,sid:expectedSid,nonce,childPid:result.pid,nativeState:observed.state,activeProcesses:observed.activeProcesses,exitCode:observed.exitCode,binding});
+  step('complete');
   console.log('R14_NATIVE_MANAGED_WRITER_TERMINAL_VERIFIED');
 }
-main().catch(error=>{console.error(error instanceof Error ? error.message : 'R14_FIXTURE_ERROR');process.exitCode=1;});
+main().catch(error=>{
+  const msg=error instanceof Error ? error.message : '';
+  const symbolic=msg.match(/\b(?:R14|NATIVE|SERVICE|MANAGED_WRITER)_[A-Z0-9_]+\b/g) ?? [];
+  const osCode=(error as NodeJS.ErrnoException | undefined)?.code;
+  const code=[...symbolic,typeof osCode==='string' && /^[A-Z0-9_]+$/.test(osCode) ? osCode : ''].filter(Boolean).join(':').slice(0,256) || 'R14_FIXTURE_ERROR';
+  diagnostic('failure',code);
+  console.error('R14_CLIENT_FAILURE '+phase+' '+code);
+  process.exitCode=1;
+});
