@@ -941,6 +941,8 @@ describe('Mandatory Regression Suite: Writer Admission & Task Recovery Lifecycle
       if (expected === 'SERVICE_RECOVERY_NATIVE_EVIDENCE_MISSING') {
         expect(recovered.error.details?.next_action).toContain('protected attempt and witness are missing');
         expect(recovered.error.recoverable).toBe(false);
+        expect(recovered.error.details?.recovery_requirement).toBe('manual_review');
+        expect(recovered.error.details?.next_action).toContain('independent environment');
       }
     }
     expect(await readFile(markerPath)).toEqual(markerBefore);
