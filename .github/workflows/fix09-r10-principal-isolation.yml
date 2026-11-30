@@ -18,6 +18,11 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'HEAD_MISMATCH' }
           if (git status --porcelain) { throw 'DIRTY_CHECKOUT' }
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build credentialed native test child
+        run: dotnet build native/fixtures/independent-principal/child/PrincipalWriter.csproj -c Release
       - name: Run independent Windows principal fixture
         shell: powershell
         env:

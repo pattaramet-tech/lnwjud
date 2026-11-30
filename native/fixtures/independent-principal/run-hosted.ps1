@@ -41,13 +41,30 @@ function Snapshot([string]$path) {
 }
 function Invoke-Writer($account, [string]$own, [string]$other) {
     $before = Snapshot $other
-    $credential = [pscredential]::new(("$env:COMPUTERNAME\" + $account.Name),$account.Password)
-    $arguments = @('-NoProfile','-NonInteractive','-File',('"' + (Join-Path $root 'writer.ps1') + '"'),
-        '-FixtureRoot',('"' + $root + '"'),'-Own',('"' + $own + '"'),'-Other',('"' + $other + '"'),'-ExpectedSid',$account.Sid.Value)
-    $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -WorkingDirectory $root -ArgumentList $arguments -PassThru
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $root 'child\PrincipalWriter.exe'
+    $start.Arguments = ('"{0}" "{1}" "{2}" "{3}"' -f $root,$own,$other,$account.Sid.Value)
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.UserName = $account.Name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $account.Password
+    $start.LoadUserProfile = $false
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $start
     try {
+        if (-not $proc.Start()) { throw 'R10_CHILD_START_FAILED' }
+        # Keep the handle returned by the original credentialed launch.
+        $handle = $proc.SafeHandle
+        if ($handle.IsInvalid -or $handle.IsClosed) { throw 'R10_CHILD_HANDLE_INVALID' }
         if (-not $proc.WaitForExit(90000)) { $proc.Kill(); $proc.WaitForExit(); throw 'R10_CHILD_TIMEOUT' }
-        if ($proc.ExitCode -ne 0) { throw "R10_CHILD_EXIT_$($proc.ExitCode)" }
+        $exitCode = $proc.ExitCode
+        if ($null -eq $exitCode) { throw 'R10_CHILD_EXIT_UNAVAILABLE' }
+        if ($exitCode -ne 0) {
+            $failure = Join-Path $own 'failure.json'
+            if (Test-Path -LiteralPath $failure -PathType Leaf) { Write-Host ('Child fixture diagnostic: ' + (Get-Content -LiteralPath $failure -Raw)) }
+            throw "R10_CHILD_EXIT_$exitCode"
+        }
         $result = Get-Content -LiteralPath (Join-Path $own 'result.json') -Raw | ConvertFrom-Json
         if ($result.sid -ne $account.Sid.Value -or $result.pid -ne $proc.Id -or $result.admin -ne $false -or $result.denied -ne 5) { throw 'R10_CHILD_IDENTITY_OR_RESULT_MISMATCH' }
         if ((Snapshot $other) -cne $before) { throw 'R10_OTHER_TREE_CHANGED' }
@@ -75,7 +92,9 @@ try {
         @{Sid=$accounts[0].Sid;Rights='ReadAndExecute';Inherit=$inherit},
         @{Sid=$accounts[1].Sid;Rights='ReadAndExecute';Inherit=$inherit}
     )
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'writer.ps1') -Destination (Join-Path $root 'writer.ps1')
+    $childSource = Join-Path $PSScriptRoot 'child\bin\Release\net8.0-windows'
+    if (-not (Test-Path -LiteralPath (Join-Path $childSource 'PrincipalWriter.exe') -PathType Leaf)) { throw 'R10_COMPILED_CHILD_MISSING' }
+    Copy-Item -LiteralPath $childSource -Destination (Join-Path $root 'child') -Recurse
     $old = Join-Path $root 'old'
     $new = Join-Path $root 'new'
     foreach ($pair in @(@{Path=$old;Account=$accounts[0]},@{Path=$new;Account=$accounts[1]})) {
