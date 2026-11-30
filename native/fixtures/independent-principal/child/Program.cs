@@ -23,22 +23,44 @@ internal static class Program
     }
     private static int Main(string[] args)
     {
-        if (args.Length != 4 && args.Length != 5) return 10;
+        if (args.Length != 4 && args.Length != 5 && args.Length != 6) return 10;
         string root = Path.GetFullPath(args[0]), own = Path.GetFullPath(args[1]), other = Path.GetFullPath(args[2]);
         if (!string.Equals(Path.GetDirectoryName(root), Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase)
             || !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(root), "^lnwjud-r10-[a-f0-9]{32}$")
             || !new[] {Path.Combine(root,"old"),Path.Combine(root,"new")}.Contains(own, StringComparer.OrdinalIgnoreCase)
             || !new[] {Path.Combine(root,"old"),Path.Combine(root,"new")}.Contains(other, StringComparer.OrdinalIgnoreCase)
             || string.Equals(own,other,StringComparison.OrdinalIgnoreCase)) return 11;
-        bool concurrent = args.Length == 5;
-        string control = concurrent ? Path.GetFullPath(args[4]) : own;
-        if (concurrent && !string.Equals(control, Path.Combine(root, "control-" + Path.GetFileName(own)), StringComparison.OrdinalIgnoreCase)) return 13;
+        bool concurrent = args.Length == 5, managed = args.Length == 6;
+        string control = concurrent || managed ? Path.GetFullPath(args[4]) : own;
+        if ((concurrent || managed) && !string.Equals(control, Path.Combine(root, "control-" + Path.GetFileName(own)), StringComparison.OrdinalIgnoreCase)) return 13;
+        if (managed && (!string.Equals(own,Path.Combine(root,"new"),StringComparison.OrdinalIgnoreCase)
+            || !System.Text.RegularExpressions.Regex.IsMatch(args[5], "^[a-f0-9]{32}$"))) return 16;
         using var id = WindowsIdentity.GetCurrent();
         bool admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
         if (id.User?.Value != args[3] || admin) return 12;
         string phase = "own-write";
         try
         {
+            if (managed)
+            {
+                // Fixed fixture executable only: no shell or arbitrary child launch.
+                phase = "managed-refusal";
+                Refuse(() => File.WriteAllText(Path.Combine(other,"existing.txt"),"cross"));
+                Refuse(() => File.WriteAllText(Path.Combine(root,"historical-fixture.json"),"cross"));
+                Refuse(() => File.WriteAllText(Path.Combine(root,"integration-state","unauthorized.txt"),"cross"));
+                phase = "managed-write";
+                string output = Path.Combine(own,"managed-authorized-write.txt");
+                using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(args[5]);
+                    file.Write(bytes);
+                    file.Flush(true);
+                }
+                string report = Path.Combine(control,"managed-result.json");
+                File.WriteAllText(report + ".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,nonce=args[5],denied=3}));
+                File.Move(report + ".tmp",report);
+                return 0;
+            }
             File.WriteAllText(Path.Combine(own,"existing.txt"),"own-write");
             string created = Path.Combine(own,"created.txt"), renamed = Path.Combine(own,"renamed.txt");
             File.WriteAllText(created,"own"); File.Move(created,renamed); File.Delete(renamed);
