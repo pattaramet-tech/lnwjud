@@ -31,7 +31,7 @@ internal static class Program
     {
         // Bounded diagnostics for the protected-service fixture; no paths or identities logged.
         Trace("R14_CHILD_ENTRY");
-        if (args.Length != 4 && args.Length != 5 && args.Length != 6 && args.Length != 7) return 10;
+        if (args.Length != 4 && args.Length != 5 && args.Length != 6 && args.Length != 7 && args.Length != 8) return 10;
         // The production ProcessManager deliberately filters SystemDrive.
         // Windows known-folder expansion may otherwise fail in this child.
         // Restore the OS-derived drive only in this disposable fixture process;
@@ -49,7 +49,10 @@ internal static class Program
             || !new[] {Path.Combine(root,"old"),Path.Combine(root,"new")}.Contains(own, StringComparer.OrdinalIgnoreCase)
             || !new[] {Path.Combine(root,"old"),Path.Combine(root,"new")}.Contains(other, StringComparer.OrdinalIgnoreCase)
             || string.Equals(own,other,StringComparison.OrdinalIgnoreCase)) return 11;
-        bool concurrent = args.Length == 5, managed = args.Length >= 6, nativeGated = args.Length == 7;
+        bool ownerProbe = args.Length == 6 && args[5] == "owner-probe";
+        bool ownerManaged = args.Length == 8 && args[7] == "owner-provisioned";
+        if (args.Length == 8 && !ownerManaged) return 21;
+        bool concurrent = args.Length == 5 || ownerProbe, managed = args.Length >= 6 && !ownerProbe, nativeGated = args.Length >= 7;
         if (nativeGated && args[6] != "native-barrier") return 17;
         string control = concurrent || managed ? Path.GetFullPath(args[4]) : own;
         if ((concurrent || managed) && !string.Equals(control, Path.Combine(root, "control-" + Path.GetFileName(own)), StringComparison.OrdinalIgnoreCase)) return 13;
@@ -88,6 +91,12 @@ internal static class Program
                 Refuse(() => File.WriteAllText(Path.Combine(other,"existing.txt"),"cross"));
                 Refuse(() => File.WriteAllText(Path.Combine(root,"historical-fixture.json"),"cross"));
                 Refuse(() => File.WriteAllText(Path.Combine(root,"integration-state","unauthorized.txt"),"cross"));
+                if (ownerManaged)
+                {
+                    phase = "owner-approval-refusal";
+                    Refuse(() => File.WriteAllText(Path.Combine(root,"owner-authority","approval.json"),"cross"));
+                    Refuse(() => File.WriteAllText(Path.Combine(root,"owner-authority","unauthorized.txt"),"cross"));
+                }
                 phase = "managed-write";
                 string output = Path.Combine(own,"managed-authorized-write.txt");
                 using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -97,7 +106,7 @@ internal static class Program
                     file.Flush(true);
                 }
                 string report = Path.Combine(control,"managed-result.json");
-                File.WriteAllText(report + ".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,nonce=args[5],denied=3}));
+                File.WriteAllText(report + ".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,nonce=args[5],denied=ownerManaged ? 5 : 3}));
                 File.Move(report + ".tmp",report);
                 return 0;
             }
@@ -132,8 +141,25 @@ internal static class Program
                 phase = "historical-record";
                 Refuse(() => File.WriteAllText(Path.Combine(root,"historical-fixture.json"),"cross"));
             }
+            if (ownerProbe)
+            {
+                phase = "owner-plan-refusal";
+                string authority = Path.Combine(root,"owner-authority");
+                string plan = Path.Combine(authority,"plan.json");
+                // Both probes have read-only access to the plan, not control.
+                _ = File.ReadAllText(plan);
+                Refuse(() => File.WriteAllText(plan,"cross"));
+                Refuse(() => File.WriteAllText(Path.Combine(authority,"approval.json"),"cross"));
+                NativeRefuse(DeleteFileNative(plan));
+                NativeRefuse(MoveFileEx(plan,Path.Combine(authority,"renamed.json"),0));
+                if (string.Equals(own,Path.Combine(root,"old"),StringComparison.OrdinalIgnoreCase))
+                {
+                    phase = "destination-state-refusal";
+                    Refuse(() => File.WriteAllText(Path.Combine(root,"native-writer-state","unauthorized.txt"),"cross"));
+                }
+            }
             string result = Path.Combine(control,"result.json");
-            File.WriteAllText(result + ".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,admin,denied=concurrent ? 6 : 5}));
+            File.WriteAllText(result + ".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,admin,denied=ownerProbe ? (string.Equals(own,Path.Combine(root,"old"),StringComparison.OrdinalIgnoreCase) ? 11 : 10) : concurrent ? 6 : 5}));
             File.Move(result + ".tmp",result);
             if (concurrent)
             {
