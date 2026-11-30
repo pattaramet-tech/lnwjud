@@ -1,0 +1,30 @@
+name: FIX-09 R11 Concurrent Principal Fixture
+on:
+  push:
+    branches: ['test/fix09-r11-concurrent-isolation']
+permissions:
+  contents: read
+jobs:
+  concurrent-principal-fixture:
+    if: github.ref == 'refs/heads/test/fix09-r11-concurrent-isolation'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'HEAD_MISMATCH' }
+          if (git status --porcelain) { throw 'DIRTY_CHECKOUT' }
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build credentialed native test child
+        run: dotnet build native/fixtures/independent-principal/child/PrincipalWriter.csproj -c Release
+      - name: Run concurrent independent principal fixture
+        shell: powershell
+        env:
+          LNWJUD_R10_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./native/fixtures/independent-principal/run-concurrent-hosted.ps1
