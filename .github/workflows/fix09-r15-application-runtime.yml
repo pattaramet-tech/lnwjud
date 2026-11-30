@@ -1,0 +1,61 @@
+name: FIX-09 R15 Application Runtime Fixture
+on:
+  push:
+    branches: ['test/fix09-r15-application-runtime']
+permissions:
+  contents: read
+jobs:
+  native-managed-fixture:
+    if: github.ref == 'refs/heads/test/fix09-r15-application-runtime'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'HEAD_MISMATCH' }
+          if (git status --porcelain) { throw 'DIRTY_CHECKOUT' }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10.15.0
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Verify native admission ordering regression
+        run: pnpm exec vitest run packages/capabilities/src/owner-takeover-native-ordering.test.ts --fileParallelism=false
+      - name: Build trusted native containment
+        run: pnpm prepare:containment
+      - name: Verify hosted service runtime hashes
+        shell: pwsh
+        run: |
+          $root = 'apps/desktop/build/native-containment'
+          $manifest = Get-Content "$root/manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.schemaVersion -ne 2 -or $manifest.buildId -ne 'lnwjud-containment-v2') { throw 'MANIFEST_INVALID' }
+          $helper = (Get-FileHash "$root/lnwjud-containment.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $pin = (Get-FileHash "$root/lnwjud-containment-pin.node" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($helper -ne $manifest.sha256 -or $pin -ne $manifest.pinSha256) { throw 'MANIFEST_HASH_MISMATCH' }
+          $generated = Get-Content 'packages/capabilities/src/containment-integrity.generated.ts' -Raw
+          foreach ($hash in @($helper,$pin)) { if (-not $generated.Contains($hash)) { throw 'GENERATED_HASH_MISMATCH' } }
+          Write-Host "R14_NATIVE_PACKAGE_HASH_VERIFIED helper=$helper pin=$pin"
+      - name: Provision matching protected service on disposable runner
+        shell: pwsh
+        run: ./scripts/prepare-windows-containment-ci.ps1
+      - name: Build credentialed native fixture child
+        run: dotnet build native/fixtures/independent-principal/child/PrincipalWriter.csproj -c Release
+      - name: Bundle fixture client with generated trust constants
+        run: node native/fixtures/independent-principal/build-application-runtime-fixture.mjs
+      - name: Run native independent writer fixture
+        shell: powershell
+        env:
+          LNWJUD_R10_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./native/fixtures/independent-principal/run-application-hosted.ps1
+      - name: Existing native application integration regression
+        run: pnpm exec vitest run packages/application/src/managed-writer-native-integration.test.ts packages/application/src/git-native-containment.test.ts --fileParallelism=false
