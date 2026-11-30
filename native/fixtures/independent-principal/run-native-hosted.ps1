@@ -203,8 +203,8 @@ try {
         if ((Get-Item -LiteralPath $trace).Length -gt 16384) { throw 'R14_TRACE_TOO_LARGE' }
         foreach ($line in (Get-Content -LiteralPath $trace)) {
             $entry = $line | ConvertFrom-Json
-            if ($entry.phase -notmatch '^[a-z-]{1,64}$' -or $entry.event -notin @('enter','failure')) { throw 'R14_TRACE_INVALID' }
-            $detail = if ($entry.event -eq 'failure') { $entry.code } else { '' }
+            if ($entry.phase -notmatch '^[a-z-]{1,64}$' -or $entry.event -notin @('enter','failure','observation')) { throw 'R14_TRACE_INVALID' }
+            $detail = if ($entry.event -in @('failure','observation')) { $entry.code } else { '' }
             if ($detail -and $detail -notmatch '^[A-Z0-9_:]{1,256}$') { throw 'R14_TRACE_CODE_INVALID' }
             Write-Host ("R14_CLIENT_TRACE " + $entry.phase + " " + $entry.event + " " + $detail)
         }

@@ -114,14 +114,39 @@ async function main() {
     environment:{SystemRoot:process.env.SystemRoot,ProgramData:programData,PATH:process.env.PATH,TEMP:process.env.TEMP,TMP:process.env.TMP},
   });
   step('native-observation');
+  const describeObservation = (source: string, observation: typeof submission.observation) => {
+    const state = observation.state.toUpperCase();
+    const reason = observation.state === 'termination_unknown' && /^[A-Z][A-Z0-9_]{0,127}$/.test(observation.reason)
+      ? ':'+observation.reason : '';
+    const outcome = observation.state === 'terminal_verified'
+      ? ':'+observation.outcome.toUpperCase()+':EXIT_'+(observation.exitCode < 0 ? 'NEG_'+Math.abs(observation.exitCode) : observation.exitCode)
+      : '';
+    diagnostic('observation', source+':'+state+reason+outcome);
+  };
   let observed = submission.observation;
+  describeObservation('SUBMISSION',observed);
+  // An RPC response can be lost after dispatch. Inspect the SAME attempt
+  // through the authenticated native authority, never resubmit or abort it.
+  // A confirmed prelaunch refusal is not a successful execution.
+  if (observed.state === 'termination_unknown') {
+    observed = await submission.handle.observe();
+    describeObservation('READ_ONLY_INSPECT',observed);
+  }
   const deadline = Date.now()+45000;
+  let lastState = observed.state;
   while (observed.state === 'running' && Date.now()<deadline) {
     await new Promise(resolve=>setTimeout(resolve,100));
     observed = await submission.handle.observe();
+    if (observed.state !== lastState) {
+      describeObservation('POLL',observed);
+      lastState = observed.state;
+    }
   }
   // Unknown state is not a terminal receipt. Retain all reservations on failure.
-  if (observed.state !== 'terminal_verified') throw new Error('R14_NATIVE_TERMINAL_UNVERIFIED: '+JSON.stringify(observed));
+  if (observed.state !== 'terminal_verified') {
+    const reason = observed.state === 'termination_unknown' && /^[A-Z][A-Z0-9_]{0,127}$/.test(observed.reason) ? ':'+observed.reason : '';
+    throw new Error('R14_NATIVE_TERMINAL_UNVERIFIED:OBSERVATION_'+observed.state.toUpperCase()+reason);
+  }
   check(observed.activeProcesses===0 && observed.outcome==='completed' && observed.exitCode===0,'R14_NATIVE_TERMINAL_FAILURE');
   step('output-verification');
   const result = await readJson(path.join(root,'control-new','managed-result.json'));
@@ -139,7 +164,7 @@ async function main() {
 }
 main().catch(error=>{
   const msg=error instanceof Error ? error.message : '';
-  const symbolic=msg.match(/\b(?:R14|NATIVE|SERVICE|MANAGED_WRITER)_[A-Z0-9_]+\b/g) ?? [];
+  const symbolic=msg.match(/\b(?:R14|NATIVE|SERVICE|MANAGED_WRITER|PIPE|WRITER|ATTEMPT|TERMINAL|ACTIVE|UPDATE|OBSERVATION)_[A-Z0-9_]+\b/g) ?? [];
   const osCode=(error as NodeJS.ErrnoException | undefined)?.code;
   const code=[...symbolic,typeof osCode==='string' && /^[A-Z0-9_]+$/.test(osCode) ? osCode : ''].filter(Boolean).join(':').slice(0,256) || 'R14_FIXTURE_ERROR';
   diagnostic('failure',code);
