@@ -29,6 +29,8 @@ jobs:
           version: 10.15.0
           run_install: false
       - run: pnpm install --frozen-lockfile
+      - name: Verify native admission ordering regression
+        run: pnpm exec vitest run packages/capabilities/src/owner-takeover-native-ordering.test.ts --fileParallelism=false
       - name: Build trusted native containment
         run: pnpm prepare:containment
       - name: Verify hosted service runtime hashes

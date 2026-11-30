@@ -1,7 +1,7 @@
 // Disposable hosted qualification only. Not a runtime entry point.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { DurableShellTaskIndex } from '../../../packages/capabilities/src/durable-shell-task-index.js';
@@ -104,13 +104,16 @@ async function main() {
   step('reservation-check');
   const reservation = await new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const}).diagnostics();
   check(reservation.unresolved_reservations === 1 && reservation.exclusive_writer_blocked,'R14_RESERVATION_NOT_HELD');
-  check(!(await lease.acquire(workspace,'competing-client','competing-session',60)).ok,'R14_COMPETING_LEASE_ACCEPTED');
+  // A competing exclusive lease probe can reconcile and abort an undispatched
+  // registration. Do not run that mutating probe in the pre-dispatch window.
+  const registered = await authority.inspect({directory:receiptDir,binding});
+  check(registered.state==='termination_unknown' && registered.reason==='NATIVE_SERVICE_ATTEMPT_NOT_DISPATCHED','R14_REGISTRATION_STATE_UNEXPECTED');
   await writeJson(path.join(newState,'native-start-audit.json'),{fixture:true,kind:'native-fixture-start',historicalTermination:'unknown',binding,nonce});
   step('native-submit');
   const submission = await authority.submitProcess({
     binding, executable:path.join(root,'child','PrincipalWriter.exe'),
-    args:[root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce],
-    cwd:target, timeoutMs:15000, maximumOutputBytes:16384,
+    args:[root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce,'native-barrier'],
+    cwd:target, timeoutMs:35000, maximumOutputBytes:16384,
     environment:{SystemRoot:process.env.SystemRoot,ProgramData:programData,PATH:process.env.PATH,TEMP:process.env.TEMP,TMP:process.env.TMP},
   });
   step('native-observation');
@@ -132,8 +135,24 @@ async function main() {
     observed = await submission.handle.observe();
     describeObservation('READ_ONLY_INSPECT',observed);
   }
+  // The fixed child waits on a nonce-bound fixture barrier before writing.
+  // This makes the actual running phase observable without a timing guess.
+  check(observed.state==='running','R14_NATIVE_RUNNING_REQUIRED:'+observed.state.toUpperCase());
+  const runningPid=observed.targetPid;
+  step('running-competition');
+  const competing=await lease.acquire(workspace,'competing-client','competing-session',60);
+  check(!competing.ok,'R14_COMPETING_LEASE_ACCEPTED');
+  const during=await new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const}).diagnostics();
+  check(during.unresolved_reservations===1 && during.exclusive_writer_blocked,'R14_RUNNING_RESERVATION_LOST');
+  const stillRunning=await submission.handle.observe();
+  check(stillRunning.state==='running' && stillRunning.targetPid===runningPid,'R14_RUNNING_ATTEMPT_CHANGED');
+  diagnostic('observation','COMPETING_LEASE_REFUSED:RUNNING_RESERVATION_RETAINED');
+  const gate=path.join(newState,'native-release-'+nonce);
+  await writeFile(gate+'.tmp',nonce,{flag:'wx'});
+  await rename(gate+'.tmp',gate);
+  step('native-observation');
   const deadline = Date.now()+45000;
-  let lastState = observed.state;
+  let lastState: typeof submission.observation.state = observed.state;
   while (observed.state === 'running' && Date.now()<deadline) {
     await new Promise(resolve=>setTimeout(resolve,100));
     observed = await submission.handle.observe();
@@ -150,7 +169,7 @@ async function main() {
   check(observed.activeProcesses===0 && observed.outcome==='completed' && observed.exitCode===0,'R14_NATIVE_TERMINAL_FAILURE');
   step('output-verification');
   const result = await readJson(path.join(root,'control-new','managed-result.json'));
-  check(result.sid===expectedSid && result.nonce===nonce && result.denied===3 && Number.isSafeInteger(result.pid) && result.pid>0,'R14_CHILD_RESULT_MISMATCH');
+  check(result.sid===expectedSid && result.nonce===nonce && result.denied===3 && result.pid===runningPid && Number.isSafeInteger(result.pid) && result.pid>0,'R14_CHILD_RESULT_MISMATCH');
   check((await readFile(path.join(target,'managed-authorized-write.txt'),'utf8'))===nonce,'R14_CHILD_OUTPUT_MISMATCH');
   step('normal-release');
   await entered.value.releaseAfterVerifiedTermination(); // re-inspects protected native proof
