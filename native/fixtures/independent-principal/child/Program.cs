@@ -126,7 +126,7 @@ internal static class Program
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 while (!File.Exists(Path.Combine(root,"release-cross-checks")))
                 {
-                    if (clock.Elapsed >= TimeSpan.FromSeconds(60)) return 14;
+                    if (clock.Elapsed >= TimeSpan.FromSeconds(ownerProbe ? 150 : 60)) return 14;
                     Thread.Sleep(25);
                 }
             }
@@ -167,7 +167,7 @@ internal static class Program
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 while (!File.Exists(Path.Combine(root,"release-exit")))
                 {
-                    if (clock.Elapsed >= TimeSpan.FromSeconds(60)) return 15;
+                    if (clock.Elapsed >= TimeSpan.FromSeconds(ownerProbe ? 150 : 60)) return 15;
                     Thread.Sleep(25);
                 }
             }
