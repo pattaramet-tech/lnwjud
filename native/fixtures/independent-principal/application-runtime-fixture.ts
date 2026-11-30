@@ -111,8 +111,15 @@ async function main() {
   const authorization={mode:'standard',applicationApproved:true,bypassApplicationAuthorization:false,source:'host_approval'} as const;
   const index=new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const});
   step('application-start');
-  const started=await service.start(identity,workspace,{executable:path.join(root,'child','PrincipalWriter.exe'),
-    args:[root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce,'native-barrier'],
+  // Use the installed framework host explicitly, not apphost discovery.
+  // ProcessManager deliberately filters the caller's environment; this
+  // fixture must not require DOTNET_ROOT to survive that production filter.
+  const dotnetHost=path.join(programFiles,'dotnet','dotnet.exe');
+  check((await lstat(dotnetHost)).isFile()&&normalize(await realpath(dotnetHost))===normalize(dotnetHost),'R15_DOTNET_HOST_INVALID');
+  const fixtureDll=path.join(root,'child','PrincipalWriter.dll');
+  check((await lstat(fixtureDll)).isFile()&&normalize(await realpath(fixtureDll))===normalize(fixtureDll),'R15_FIXTURE_DLL_INVALID');
+  const started=await service.start(identity,workspace,{executable:dotnetHost,
+    args:[fixtureDll,root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce,'native-barrier'],
     timeoutMs:35000,userConfirmed:true},undefined,authorization);
   if(!started.ok) throw new Error('R15_APPLICATION_START_REFUSED:'+started.error.code);
   const processId=started.value.processId;
@@ -126,6 +133,18 @@ async function main() {
   check(binding && binding.taskId===processId && binding.reservationId===marker.taskId &&
     binding.ownerClientId===actor && binding.ownerSessionId===session && binding.workspaceId===workspace,'R15_APPLICATION_BINDING_MISMATCH');
   const handle=authority.attachProcess(binding);
+  const reportNative=async(source:string, observation:Awaited<ReturnType<typeof handle.observe>>)=>{
+    const outcome=observation.state==='terminal_verified'?':'+observation.outcome.toUpperCase()+':EXIT_'+String(observation.exitCode>>>0):'';
+    diagnostic('observation',source+':'+observation.state.toUpperCase()+outcome);
+    try {
+      const output=await handle.readOutput({stdoutOffset:0,stderrOffset:0});
+      if(output.state==='available'){
+        const bytes=Buffer.concat([output.stdout,output.stderr]).toString('utf8');
+        for(const code of new Set(bytes.match(/\bR14_CHILD_[A-Z_]+\b/g)??[])) diagnostic('observation',code);
+        if(/hostfxr|\.NET (?:runtime|location)|You must install or update .NET/i.test(bytes)) diagnostic('observation','R15_CHILD_DOTNET_BOOTSTRAP_FAILURE');
+      }
+    }catch{diagnostic('observation','R15_CHILD_OUTPUT_UNAVAILABLE');}
+  };
   await writeJson(path.join(newState,'native-start-audit.json'),{fixture:true,kind:'application-fixture-start',historicalTermination:'unknown',binding,nonce});
   const unauthorized=await service.status({...identity,sessionId:'different-session'},workspace,processId);
   check(!unauthorized.ok && unauthorized.error.code==='PERMISSION_DENIED','R15_FOREIGN_SESSION_ACCEPTED');
@@ -137,10 +156,14 @@ async function main() {
     try {ready=await readJson(readyPath);break;}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     const state=await handle.observe();
-    if(state.state!=='running') throw new Error('R15_CHILD_EXIT_BEFORE_READY:'+state.state.toUpperCase()+(state.state==='terminal_verified'?':EXIT_'+String(state.exitCode>>>0):''));
+    if(state.state!=='running'){
+      await reportNative('BEFORE_READY',state);
+      throw new Error('R15_CHILD_EXIT_BEFORE_READY');
+    }
     await new Promise(resolve=>setTimeout(resolve,50));
   }
-  check(ready && ready.sid===expectedSid && ready.pid===runningPid && ready.nonce===nonce && ready.admin===false,'R15_CHILD_READY_MISMATCH');
+  if(!ready){await reportNative('READY_TIMEOUT',await handle.observe());throw new Error('R15_CHILD_READY_TIMEOUT');}
+  check(ready.sid===expectedSid && ready.pid===runningPid && ready.nonce===nonce && ready.admin===false,'R15_CHILD_READY_MISMATCH');
   diagnostic('observation','CHILD_READY_VERIFIED');
   step('running-competition');
   const before=await handle.observe();
@@ -160,7 +183,10 @@ async function main() {
     await new Promise(resolve=>setTimeout(resolve,100));
     terminal=await service.status(identity,workspace,processId);
   }
-  check(terminal.ok&&terminal.value.state==='exited'&&terminal.value.exitCode===0,'R15_APPLICATION_TERMINAL_FAILURE');
+  if(!terminal.ok||terminal.value.state!=='exited'||terminal.value.exitCode!==0){
+    await reportNative('APPLICATION_TERMINAL_FAILURE',await handle.observe());
+    throw new Error('R15_APPLICATION_TERMINAL_FAILURE');
+  }
   const observed=await handle.observe();
   check(observed.state==='terminal_verified'&&observed.outcome==='completed'&&observed.exitCode===0&&observed.activeProcesses===0,'R15_NATIVE_TERMINAL_FAILURE');
   diagnostic('observation','APPLICATION_EXITED:NATIVE_TERMINAL_VERIFIED:EXIT_0');
