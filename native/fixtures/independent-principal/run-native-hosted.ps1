@@ -210,7 +210,17 @@ try {
         }
     } else { Write-Host 'R14_CLIENT_TRACE_MISSING' }
     if (-not $finished) { throw 'R14_NATIVE_CLIENT_TIMEOUT' }
-    if ($proc.ExitCode -ne 0) { throw "R14_NATIVE_CLIENT_EXIT_$($proc.ExitCode)" }
+    if ($proc.ExitCode -ne 0) {
+        $failure = Join-Path $newControl 'failure.json'
+        if (Test-Path -LiteralPath $failure -PathType Leaf) {
+            if ((Get-Item -LiteralPath $failure).Length -gt 2048) { throw 'R14_CHILD_FAILURE_RECORD_TOO_LARGE' }
+            $details = Get-Content -LiteralPath $failure -Raw | ConvertFrom-Json
+            if ($details.phase -match '^[a-z-]{1,64}$' -and $details.error -match '^[A-Za-z0-9_]{1,64}$') {
+                Write-Host ("R14_CHILD_FAILURE " + $details.phase + " " + $details.error + " HRESULT=" + [int]$details.hresult)
+            }
+        }
+        throw "R14_NATIVE_CLIENT_EXIT_$($proc.ExitCode)"
+    }
     $verified = Get-Content -LiteralPath (Join-Path $newState 'native-result.json') -Raw | ConvertFrom-Json
     if ($verified.fixture -ne $true -or $verified.sid -ne $accounts[1].Sid.Value -or $verified.nonce -ne $executionNonce -or $verified.nativeState -ne 'terminal_verified' -or $verified.activeProcesses -ne 0 -or $verified.exitCode -ne 0 -or $verified.childPid -eq $a.Id -or $verified.childPid -eq $b.Id) { throw 'R14_NATIVE_RESULT_MISMATCH' }
     & $nodeFixture $bundle verify $root $owner.Value $env:GITHUB_RUN_ID $executionNonce

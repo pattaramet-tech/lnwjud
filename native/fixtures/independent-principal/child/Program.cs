@@ -21,8 +21,16 @@ internal static class Program
         if (success || Marshal.GetLastWin32Error() != 5)
             throw new InvalidOperationException("Expected native ERROR_ACCESS_DENIED");
     }
+    private static void Trace(string code)
+    {
+        // A service-launched console may have no usable stderr. Diagnostics
+        // must never cause the fixture process itself to exit.
+        try { Console.Error.WriteLine(code); } catch (IOException) { } catch (InvalidOperationException) { }
+    }
     private static int Main(string[] args)
     {
+        // Bounded diagnostics for the protected-service fixture; no paths or identities logged.
+        Trace("R14_CHILD_ENTRY");
         if (args.Length != 4 && args.Length != 5 && args.Length != 6 && args.Length != 7) return 10;
         string root = Path.GetFullPath(args[0]), own = Path.GetFullPath(args[1]), other = Path.GetFullPath(args[2]);
         if (!string.Equals(Path.GetDirectoryName(root), Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase)
@@ -36,23 +44,27 @@ internal static class Program
         if ((concurrent || managed) && !string.Equals(control, Path.Combine(root, "control-" + Path.GetFileName(own)), StringComparison.OrdinalIgnoreCase)) return 13;
         if (managed && (!string.Equals(own,Path.Combine(root,"new"),StringComparison.OrdinalIgnoreCase)
             || !System.Text.RegularExpressions.Regex.IsMatch(args[5], "^[a-f0-9]{32}$"))) return 16;
+        Trace("R14_CHILD_PATHS_VALID");
         using var id = WindowsIdentity.GetCurrent();
         bool admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
         if (id.User?.Value != args[3] || admin) return 12;
+        Trace("R14_CHILD_IDENTITY_VALID");
         string phase = "own-write";
         try
         {
             if (managed)
             {
                 // Fixed fixture executable only: no shell or arbitrary child launch.
-                phase = "managed-refusal";
-                Refuse(() => File.WriteAllText(Path.Combine(other,"existing.txt"),"cross"));
-                Refuse(() => File.WriteAllText(Path.Combine(root,"historical-fixture.json"),"cross"));
-                Refuse(() => File.WriteAllText(Path.Combine(root,"integration-state","unauthorized.txt"),"cross"));
+                // Establish readiness after path and identity validation, before
+                // testing competition, and before any workspace mutations.
                 if (nativeGated)
                 {
                     phase = "native-running-barrier";
                     string gate = Path.Combine(root,"native-writer-state","native-release-"+args[5]);
+                    string ready = Path.Combine(control,"native-ready-"+args[5]+".json");
+                    File.WriteAllText(ready+".tmp",JsonSerializer.Serialize(new {sid=id.User.Value,pid=Environment.ProcessId,nonce=args[5],admin}));
+                    File.Move(ready+".tmp",ready);
+                    Trace("R14_CHILD_READY");
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     while (!File.Exists(gate))
                     {
@@ -61,6 +73,10 @@ internal static class Program
                     }
                     if (File.ReadAllText(gate) != args[5]) return 19;
                 }
+                phase = "managed-refusal";
+                Refuse(() => File.WriteAllText(Path.Combine(other,"existing.txt"),"cross"));
+                Refuse(() => File.WriteAllText(Path.Combine(root,"historical-fixture.json"),"cross"));
+                Refuse(() => File.WriteAllText(Path.Combine(root,"integration-state","unauthorized.txt"),"cross"));
                 phase = "managed-write";
                 string output = Path.Combine(own,"managed-authorized-write.txt");
                 using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -122,6 +138,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            Trace("R14_CHILD_EXCEPTION");
             try { File.WriteAllText(Path.Combine(control,"failure.json"),JsonSerializer.Serialize(new {phase,error=ex.GetType().Name,hresult=ex.HResult})); }
             catch { }
             return 90;

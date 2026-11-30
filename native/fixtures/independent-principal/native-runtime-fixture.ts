@@ -114,7 +114,9 @@ async function main() {
     binding, executable:path.join(root,'child','PrincipalWriter.exe'),
     args:[root,target,path.join(root,'old'),expectedSid,path.join(root,'control-new'),nonce,'native-barrier'],
     cwd:target, timeoutMs:35000, maximumOutputBytes:16384,
-    environment:{SystemRoot:process.env.SystemRoot,ProgramData:programData,PATH:process.env.PATH,TEMP:process.env.TEMP,TMP:process.env.TMP},
+    environment:{SystemRoot:process.env.SystemRoot,windir:process.env.windir,ProgramData:programData,ProgramFiles:programFiles,
+      SystemDrive:process.env.SystemDrive,ComSpec:process.env.ComSpec,DOTNET_ROOT:path.join(programFiles,'dotnet'),
+      PATH:process.env.PATH,TEMP:process.env.TEMP,TMP:process.env.TMP},
   });
   step('native-observation');
   const describeObservation = (source: string, observation: typeof submission.observation) => {
@@ -139,13 +141,52 @@ async function main() {
   // This makes the actual running phase observable without a timing guess.
   check(observed.state==='running','R14_NATIVE_RUNNING_REQUIRED:'+observed.state.toUpperCase());
   const runningPid=observed.targetPid;
+  // RUNNING means the service resumed the process; it does not mean the
+  // executable initialized. Require an application readiness witness.
+  const readyPath=path.join(root,'control-new','native-ready-'+nonce+'.json');
+  const traceOutput=async()=> {
+    try {
+      const output=await submission.handle.readOutput({stdoutOffset:0,stderrOffset:0});
+      if (output.state==='available') {
+        const bytes=Buffer.concat([output.stdout,output.stderr]).toString('utf8');
+        for(const code of new Set(bytes.match(/\bR14_CHILD_[A-Z_]+\b/g)??[])) diagnostic('observation',code);
+        // Log only a classified runtime startup error, not arbitrary child text.
+        if (/hostfxr|\.NET (?:runtime|location)|You must install or update .NET/i.test(bytes)) diagnostic('observation','R14_CHILD_DOTNET_BOOTSTRAP_FAILURE');
+      }
+    } catch { diagnostic('observation','R14_CHILD_OUTPUT_UNAVAILABLE'); }
+  };
+  step('child-readiness');
+  const readyDeadline=Date.now()+12000;
+  let ready: {sid:string;pid:number;nonce:string;admin:boolean}|undefined;
+  while(Date.now()<readyDeadline) {
+    try { ready=await readJson(readyPath); break; }
+    catch(error) { if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error; }
+    observed=await submission.handle.observe();
+    if(observed.state!=='running') {
+      describeObservation('BEFORE_READY',observed);
+      await traceOutput();
+      throw new Error('R14_CHILD_EXIT_BEFORE_READY');
+    }
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  check(ready && ready.sid===expectedSid && ready.pid===runningPid && ready.nonce===nonce && ready.admin===false,'R14_CHILD_READY_MISMATCH');
+  diagnostic('observation','CHILD_READY_VERIFIED');
+  const preCompetition=await submission.handle.observe();
+  describeObservation('BEFORE_COMPETITION',preCompetition);
+  if(preCompetition.state!=='running'||preCompetition.targetPid!==runningPid) {
+    await traceOutput(); throw new Error('R14_CHILD_NOT_RUNNING_BEFORE_COMPETITION');
+  }
   step('running-competition');
   const competing=await lease.acquire(workspace,'competing-client','competing-session',60);
   check(!competing.ok,'R14_COMPETING_LEASE_ACCEPTED');
   const during=await new DurableShellTaskIndex(tasks,{maxConcurrentTasks:16,inspectTask:async ()=>'missing' as const}).diagnostics();
-  check(during.unresolved_reservations===1 && during.exclusive_writer_blocked,'R14_RUNNING_RESERVATION_LOST');
   const stillRunning=await submission.handle.observe();
-  check(stillRunning.state==='running' && stillRunning.targetPid===runningPid,'R14_RUNNING_ATTEMPT_CHANGED');
+  describeObservation('AFTER_COMPETITION',stillRunning);
+  diagnostic('observation','RESERVATIONS_'+during.unresolved_reservations+':BLOCKED_'+String(during.exclusive_writer_blocked).toUpperCase());
+  if(stillRunning.state!=='running'||stillRunning.targetPid!==runningPid) {
+    await traceOutput(); throw new Error('R14_CHILD_EXIT_DURING_COMPETITION');
+  }
+  check(during.unresolved_reservations===1 && during.exclusive_writer_blocked,'R14_RUNNING_RESERVATION_LOST');
   diagnostic('observation','COMPETING_LEASE_REFUSED:RUNNING_RESERVATION_RETAINED');
   const gate=path.join(newState,'native-release-'+nonce);
   await writeFile(gate+'.tmp',nonce,{flag:'wx'});
@@ -166,7 +207,9 @@ async function main() {
     const reason = observed.state === 'termination_unknown' && /^[A-Z][A-Z0-9_]{0,127}$/.test(observed.reason) ? ':'+observed.reason : '';
     throw new Error('R14_NATIVE_TERMINAL_UNVERIFIED:OBSERVATION_'+observed.state.toUpperCase()+reason);
   }
-  check(observed.activeProcesses===0 && observed.outcome==='completed' && observed.exitCode===0,'R14_NATIVE_TERMINAL_FAILURE');
+  if(observed.activeProcesses!==0 || observed.outcome!=='completed'||observed.exitCode!==0) {
+    describeObservation('TERMINAL',observed); await traceOutput(); throw new Error('R14_NATIVE_TERMINAL_FAILURE');
+  }
   step('output-verification');
   const result = await readJson(path.join(root,'control-new','managed-result.json'));
   check(result.sid===expectedSid && result.nonce===nonce && result.denied===3 && result.pid===runningPid && Number.isSafeInteger(result.pid) && result.pid>0,'R14_CHILD_RESULT_MISMATCH');
